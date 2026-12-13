@@ -1,6 +1,7 @@
 """Tests for the TP-Link cloud client (Tapo #1)."""
 from __future__ import annotations
 
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -287,3 +288,67 @@ async def test_notification_error_is_reported() -> None:
 
     with pytest.raises(TPLinkCloudError, match="Parameter has different type"):
         await cloud.async_get_notifications()
+
+
+async def test_relay_session_is_requested_from_the_cipc_api() -> None:
+    cloud = _cloud("tapo")
+    cloud.token = "account-token"
+    cloud._cipc_url = "https://cipc.example"
+    response = MagicMock()
+    response.status = 200
+    response.json = AsyncMock(
+        return_value={
+            "errorCode": 0,
+            "result": {
+                "relayUrl": "https://relay.example/rs?blob",
+                "relayToken": "token=x;tokenType=cipcAuthToken",
+            },
+        }
+    )
+    response.__aenter__ = AsyncMock(return_value=response)
+    response.__aexit__ = AsyncMock(return_value=False)
+    cloud._session.post = MagicMock(return_value=response)
+
+    relay = await cloud.async_request_relay(
+        "device", "SMART.TAPODOORBELL", "preview-device"
+    )
+
+    assert relay["relayUrl"] == "https://relay.example/rs?blob"
+    request = cloud._session.post.call_args
+    assert request.args[0] == "https://cipc.example/v2/relay/request"
+    body = json.loads(request.kwargs["data"])
+    assert body["deviceId"] == "device"
+    assert body["deviceType"] == "SMART.TAPODOORBELL"
+    assert body["trackId"] == "preview-device"
+    assert body["streamType"] == 0
+    # The relay API takes the raw token, unlike the ut|-prefixed app-server.
+    assert request.kwargs["headers"]["Authorization"] == "account-token"
+
+
+async def test_relay_rejection_is_reported() -> None:
+    cloud = _cloud("tapo")
+    cloud.token = "account-token"
+    cloud._cipc_url = "https://cipc.example"
+    response = MagicMock()
+    response.status = 200
+    response.json = AsyncMock(return_value={"errorCode": -1, "result": {}})
+    response.__aenter__ = AsyncMock(return_value=response)
+    response.__aexit__ = AsyncMock(return_value=False)
+    cloud._session.post = MagicMock(return_value=response)
+
+    with pytest.raises(TPLinkCloudError, match="refused the session"):
+        await cloud.async_request_relay("device", "SMART.TAPODOORBELL", "track")
+
+
+async def test_relay_unauthorized_expires_the_token() -> None:
+    cloud = _cloud("tapo")
+    cloud.token = "account-token"
+    cloud._cipc_url = "https://cipc.example"
+    response = MagicMock()
+    response.status = 401
+    response.__aenter__ = AsyncMock(return_value=response)
+    response.__aexit__ = AsyncMock(return_value=False)
+    cloud._session.post = MagicMock(return_value=response)
+
+    with pytest.raises(TPLinkTokenExpiredError):
+        await cloud.async_request_relay("device", "SMART.TAPODOORBELL", "track")

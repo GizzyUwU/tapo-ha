@@ -74,6 +74,11 @@
       "last_event": {
         "name": "Last event snapshot"
       }
+    },
+    "camera": {
+      "live_view": {
+        "name": "Live view"
+      }
     }
   }
 }

@@ -75,6 +75,13 @@ NBU_APP_VER = "3.20.753"
 NBU_PAGE_SIZE = 20
 NBU_MAX_PAGES = 50
 
+# Cloud relay (CIPC) that carries the camera live stream. The app asks this
+# service for a relay session and then pulls MPEG-TS from the relay; no LAN
+# address or camera password is involved.
+CIPC_SERVICE_ID = "cipc.api"
+RELAY_STREAM_TYPE_PREVIEW = 0
+RELAY_RESOLUTION_HD = "HD"
+
 # The Tapo app surfaces camera and doorbell detections (motion, person,
 # ring) as app notifications; the device event log itself is empty for
 # shared cameras and doorbells. This history is the cloud-side event
@@ -273,6 +280,7 @@ class TPLinkCloud:
 
         self.token: str | None = None
         self.refresh_token: str | None = None
+        self._cipc_url: str | None = None
 
         self._query_params = {
             "appName": self._app_type,
@@ -445,10 +453,10 @@ class TPLinkCloud:
             error_code=error_code,
         )
 
-    async def async_get_app_server_url(self) -> str:
-        """Resolve the Tapo app-server ("NBU") host for this account."""
+    async def async_resolve_service(self, service_id: str) -> str:
+        """Resolve one of the account's regional service URLs by id."""
         envelope = await self._post(
-            self.host, PATH_APP_SERVICE_URL, {"serviceIds": [NBU_SERVICE_ID]}
+            self.host, PATH_APP_SERVICE_URL, {"serviceIds": [service_id]}
         )
         error_code, error_message = _envelope_error(envelope)
         if error_code != 0:
@@ -457,10 +465,14 @@ class TPLinkCloud:
                 error_code=error_code,
             )
         urls = (envelope.get("result") or {}).get("serviceUrls") or {}
-        url = urls.get(NBU_SERVICE_ID)
+        url = urls.get(service_id)
         if not isinstance(url, str) or not url:
-            raise TPLinkCloudError("Tapo app-server URL missing from the cloud answer")
+            raise TPLinkCloudError(f"Cloud did not return a URL for {service_id}")
         return url
+
+    async def async_get_app_server_url(self) -> str:
+        """Resolve the Tapo app-server ("NBU") host for this account."""
+        return await self.async_resolve_service(NBU_SERVICE_ID)
 
     async def _nbu_get(
         self, app_server_url: str, url_path: str, params: dict[str, Any]
@@ -560,6 +572,91 @@ class TPLinkCloud:
             )
         result = envelope.get("result")
         return result if isinstance(result, dict) else {}
+
+    async def async_get_cipc_url(self) -> str:
+        """Resolve (and cache) the cloud relay API for this account."""
+        if not self._cipc_url:
+            self._cipc_url = await self.async_resolve_service(CIPC_SERVICE_ID)
+        return self._cipc_url
+
+    async def async_request_relay(
+        self,
+        device_id: str,
+        device_type: str,
+        track_id: str,
+        resolution: str = RELAY_RESOLUTION_HD,
+    ) -> dict[str, Any]:
+        """Ask the cloud relay for a media session to a camera.
+
+        This is the app's own remote live-view path: the relay API takes
+        the raw account token (no ``ut|`` prefix) and answers with the
+        stream address plus a short-lived relay token.
+        """
+        cipc_url = await self.async_get_cipc_url()
+        body = {
+            "cloudType": 2,
+            "customParams": json.dumps(
+                {
+                    "audio_config": {
+                        "encode_type": "G711ulaw",
+                        "sample_rate": "16",
+                    }
+                }
+            ),
+            "dataTimeoutCount": 0,
+            "deviceId": device_id,
+            "deviceType": device_type,
+            "playerId": self._term_id,
+            "preConnection": 0,
+            "resolution": resolution,
+            "rootCaVer": "1",
+            "streamType": RELAY_STREAM_TYPE_PREVIEW,
+            "trackId": track_id,
+        }
+        headers = {
+            "Authorization": self.token or "",
+            "X-Client-Id": self._term_id,
+            "X-Source": "tapo-app",
+            "X-Brand": "TPLINK",
+            "X-Ca-Type": "cloud-self",
+            "X-Request-Signature": "tapo_cloud",
+            "Content-Type": "application/json; charset=UTF-8",
+            "User-Agent": f"Tapo_APP/tapo_cloud/{APP_VER}_Android/Android 14",
+        }
+        try:
+            async with self._session.post(
+                f"{cipc_url.rstrip('/')}/v2/relay/request",
+                data=json.dumps(body).encode(),
+                headers=headers,
+                ssl=self._ssl,
+                timeout=REQUEST_TIMEOUT,
+            ) as response:
+                if response.status in (401, 403):
+                    raise TPLinkTokenExpiredError(
+                        "Cloud relay rejected the token "
+                        f"(HTTP {response.status})"
+                    )
+                if response.status != 200:
+                    raise TPLinkCloudError(
+                        f"HTTP {response.status} from the cloud relay: "
+                        f"{response.reason}"
+                    )
+                answer = await response.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            self._cipc_url = None
+            raise TPLinkCloudError(
+                f"Connection error calling the cloud relay: {err}"
+            ) from err
+        code = answer.get("errorCode", answer.get("error_code"))
+        if code not in (0, None):
+            raise TPLinkCloudError(
+                f"Cloud relay refused the session ({code})",
+                error_code=code if isinstance(code, int) else None,
+            )
+        result = answer.get("result") or {}
+        if not result.get("relayUrl") or not result.get("relayToken"):
+            raise TPLinkCloudError("Cloud relay answer is missing the stream address")
+        return result
 
     async def async_passthrough(
         self, app_server_url: str, device_id: str, request_data: dict[str, Any]
@@ -794,6 +891,21 @@ class TPLinkCloudBridge:
         """One page of Tapo app notifications, with token refresh."""
         return await self._async_call(
             self.tapo, lambda: self.tapo.async_get_notifications(index)
+        )
+
+    async def async_request_relay(
+        self,
+        device_id: str,
+        device_type: str,
+        track_id: str,
+        resolution: str = RELAY_RESOLUTION_HD,
+    ) -> dict[str, Any]:
+        """Open a cloud relay media session for a camera, refreshing if needed."""
+        return await self._async_call(
+            self.tapo,
+            lambda: self.tapo.async_request_relay(
+                device_id, device_type, track_id, resolution
+            ),
         )
 
     def _log_things_failure(self, err: TPLinkCloudError) -> None:
