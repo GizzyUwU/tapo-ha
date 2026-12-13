@@ -6,8 +6,12 @@ import uuid
 from typing import Any
 
 import voluptuous as vol
-
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -24,10 +28,10 @@ from .const import (
     CONF_KASA_REFRESH_TOKEN,
     CONF_LOCAL_PROBE,
     CONF_SCAN_INTERVAL,
-    DEFAULT_LOCAL_PROBE,
     CONF_TAPO_HOST,
     CONF_TAPO_REFRESH_TOKEN,
     CONF_TERM_ID,
+    DEFAULT_LOCAL_PROBE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MAX_SCAN_INTERVAL,

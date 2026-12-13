@@ -21,7 +21,6 @@ from .api import (
     TPLinkCloudError,
     TPLinkMFARequiredError,
 )
-from .discovery import LocalInfo, async_probe_local, normalize_mac
 from .const import (
     CONF_KASA_HOST,
     CONF_KASA_REFRESH_TOKEN,
@@ -35,6 +34,7 @@ from .const import (
     EVENT_DEVICE_ONLINE,
     STATUS_ONLINE,
 )
+from .discovery import LocalInfo, async_probe_local, normalize_mac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -178,17 +178,6 @@ class CloudDevice:
         return []
 
 
-def _presence_only(device: CloudDevice) -> bool:
-    """Whether only presence can be read for this device.
-
-    Cameras and doorbells answer the Tapo app over its own app-server;
-    the legacy account-cloud passthrough reports them as "Device is
-    offline" even while the app shows them online. Their online state
-    comes from the status in ``info``, so there is no state to poll.
-    """
-    return device.is_camera
-
-
 def _normalize_emeter(raw: dict[str, Any]) -> dict[str, Any]:
     """Normalize emeter get_realtime fields across firmware generations.
 
@@ -282,7 +271,7 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         semaphore = asyncio.Semaphore(_MAX_CONCURRENCY)
 
         async def fetch_state(device: CloudDevice) -> None:
-            if _presence_only(device):
+            if device.is_camera:
                 # Cameras and doorbells only answer the Tapo app-server.
                 # Legacy passthrough always reports them offline, so
                 # their presence is the status already in info.

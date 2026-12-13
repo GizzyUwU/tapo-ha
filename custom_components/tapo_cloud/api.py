@@ -330,7 +330,7 @@ class TPLinkCloud:
                         f"HTTP {response.status} from {url_path}: {response.reason}"
                     )
                 return await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+        except (TimeoutError, aiohttp.ClientError) as err:
             raise TPLinkCloudError(f"Connection error calling {url_path}: {err}") from err
 
     async def _get_regional_url(self, username: str) -> str:
@@ -510,7 +510,7 @@ class TPLinkCloud:
                         f"HTTP {response.status} from {url_path}: {response.reason}"
                     )
                 return await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+        except (TimeoutError, aiohttp.ClientError) as err:
             raise TPLinkCloudError(
                 f"Connection error calling the Tapo app-server: {err}"
             ) from err
@@ -642,7 +642,7 @@ class TPLinkCloud:
                         f"{response.reason}"
                     )
                 answer = await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+        except (TimeoutError, aiohttp.ClientError) as err:
             self._cipc_url = None
             raise TPLinkCloudError(
                 f"Connection error calling the cloud relay: {err}"

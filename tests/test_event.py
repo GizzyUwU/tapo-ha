@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from custom_components.tapo_cloud.coordinator import CloudNotification
 from custom_components.tapo_cloud.event import (
-    DETECTION_EVENTS,
     DETECTION_EVENT_TYPES,
-    DOORBELL_EVENTS,
+    DETECTION_EVENTS,
     DOORBELL_EVENT_TYPES,
+    DOORBELL_EVENTS,
     TapoCloudDetectionEvent,
     TapoCloudDoorbellEvent,
 )

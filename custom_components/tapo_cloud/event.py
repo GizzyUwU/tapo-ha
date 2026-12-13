@@ -1,7 +1,7 @@
 """Event platform: doorbell rings and camera detections from app notifications."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 from homeassistant.components.event import (
     DoorbellEventType,
@@ -91,7 +91,7 @@ class TapoCloudEventEntity(TapoCloudEntity, EventEntity):
     refresh, so each entity sees every event exactly once per update.
     """
 
-    _event_map: dict[str, str] = {}
+    _event_map: ClassVar[dict[str, str]] = {}
 
     def __init__(
         self, coordinator: TapoCloudCoordinator, device_id: str, key: str

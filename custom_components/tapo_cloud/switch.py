@@ -9,7 +9,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, SWITCH_DEVICE_TYPES, WALL_SWITCH_MODEL_PREFIXES
-from .coordinator import CloudDevice, TapoCloudCoordinator
+from .coordinator import TapoCloudCoordinator
 from .entity import TapoCloudEntity
 
 

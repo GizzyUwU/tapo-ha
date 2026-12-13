@@ -12,6 +12,7 @@ from time import monotonic
 from urllib.parse import urlparse
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
+from homeassistant.components.stream import Stream
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -40,9 +41,6 @@ PREVIEW_REQUEST = (
 
 class _PipeProtocol(asyncio.streams.FlowControlMixin, asyncio.Protocol):
     """Flow-controlled writer for the pipe Home Assistant's stream reads."""
-
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        super().__init__(loop=loop)
 
 
 def _control_frame(payload: str) -> bytes:
@@ -203,7 +201,6 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
         self._pipe_transport: asyncio.WriteTransport | None = None
         self._pipe_protocol: asyncio.streams.FlowControlMixin | None = None
         self._relay_task: asyncio.Task | None = None
-        self._media_parts = 0
 
     @property
     def use_stream_for_stills(self) -> bool:
@@ -216,7 +213,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             return None
         return f"pipe:{self._read_fd}"
 
-    async def async_create_stream(self):
+    async def async_create_stream(self) -> Stream | None:
         await self._async_ensure_relay()
         return await super().async_create_stream()
 
@@ -233,6 +230,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
         if self._pipe_transport is not None:
             self._pipe_transport.close()
             self._pipe_transport = None
+            self._pipe_protocol = None
         if self._read_fd is not None:
             with contextlib.suppress(OSError):
                 os.close(self._read_fd)
@@ -258,7 +256,6 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             self._pipe_protocol = protocol
         if self._relay_task is not None and not self._relay_task.done():
             return
-        self._media_parts = 0
         writer = asyncio.StreamWriter(
             self._pipe_transport, self._pipe_protocol, None, loop
         )
@@ -333,6 +330,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             host,
             track_id,
         )
+        first_part = True
         try:
             writer.write(
                 _relay_head(relay, track_id, request_path, host, term_id).encode()
@@ -351,13 +349,13 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
                     _read_part(reader), IDLE_TIMEOUT
                 )
                 if "video/mp2t" in content_type:
-                    if self._media_parts == 0:
+                    if first_part:
+                        first_part = False
                         _LOGGER.debug(
                             "Live view first media part for %s: %s bytes",
                             self.entity_id,
                             len(payload),
                         )
-                    self._media_parts += 1
                     yield payload
                 elif "application/json" in content_type:
                     code = _control_error(payload)

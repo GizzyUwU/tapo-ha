@@ -1,7 +1,6 @@
 """Sensor platform: energy monitoring readings via the cloud."""
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 from homeassistant.components.sensor import (
@@ -21,7 +20,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
-from .coordinator import CloudDevice, TapoCloudCoordinator
+from .coordinator import TapoCloudCoordinator
 from .entity import TapoCloudEntity
 
 
