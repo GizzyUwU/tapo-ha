@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import monotonic
@@ -28,6 +29,7 @@ from .const import (
     CONF_TAPO_HOST,
     CONF_TAPO_REFRESH_TOKEN,
     DEFAULT_LOCAL_PROBE,
+    DEFAULT_STREAM_QUALITY,
     DOMAIN,
     EMETER_MODEL_PREFIXES,
     EVENT_DEVICE_OFFLINE,
@@ -232,6 +234,11 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         self._notification_total = 0
         self._notifications_seeded = False
         self._notification_error: str | None = None
+        # Live-view resolution per camera, chosen by the select entity.
+        self.stream_quality: dict[str, str] = {}
+        self._quality_listeners: dict[
+            str, Callable[[], Awaitable[None]]
+        ] = {}
 
     async def _async_update_data(self) -> dict[str, CloudDevice]:
         probe_enabled = self.entry.options.get(CONF_LOCAL_PROBE, DEFAULT_LOCAL_PROBE)
@@ -397,6 +404,29 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                 device.model,
                 "online" if device.online else "offline",
             )
+
+    def stream_quality_for(self, device_id: str) -> str:
+        """Resolution the camera should request for live view."""
+        return self.stream_quality.get(device_id, DEFAULT_STREAM_QUALITY)
+
+    def async_register_stream_quality_listener(
+        self, device_id: str, listener: Callable[[], Awaitable[None]]
+    ) -> Callable[[], None]:
+        """Call ``listener`` when the device's stream quality changes."""
+        self._quality_listeners[device_id] = listener
+
+        def _unregister() -> None:
+            self._quality_listeners.pop(device_id, None)
+
+        return _unregister
+
+    async def async_set_stream_quality(self, device_id: str, quality: str) -> None:
+        """Change the live-view resolution and restart a running relay."""
+        if self.stream_quality_for(device_id) == quality:
+            return
+        self.stream_quality[device_id] = quality
+        if listener := self._quality_listeners.get(device_id):
+            await listener()
 
     async def _async_fetch_notifications(self) -> None:
         """Collect camera/doorbell events from the app notification history.

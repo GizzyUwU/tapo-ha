@@ -9,6 +9,7 @@ from custom_components.tapo_cloud.camera import (
     CLIENT_BOUNDARY,
     _control_error,
     _control_frame,
+    _preview_request,
     _read_part,
     _relay_head,
 )
@@ -83,3 +84,13 @@ def test_control_error_reads_device_refusals() -> None:
     )
     assert _control_error(b'{"type":"response","params":{"error_code":0}}') == 0
     assert _control_error(b"not json") == 0
+
+
+def test_preview_request_uses_the_selected_resolution() -> None:
+    import json
+
+    request = json.loads(_preview_request("VGA"))
+
+    assert request["params"]["preview"]["resolutions"] == ["VGA"]
+    assert request["params"]["preview"]["audio"] == ["default"]
+    assert request["params"]["method"] == "get"

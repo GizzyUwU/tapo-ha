@@ -11,9 +11,16 @@ PLATFORMS: list[Platform] = [
     Platform.EVENT,
     Platform.IMAGE,
     Platform.LIGHT,
+    Platform.SELECT,
     Platform.SENSOR,
     Platform.SWITCH,
 ]
+
+# Live-view resolution requested from the camera over the cloud relay.
+STREAM_QUALITY_HD = "HD"
+STREAM_QUALITY_VGA = "VGA"
+STREAM_QUALITIES = (STREAM_QUALITY_HD, STREAM_QUALITY_VGA)
+DEFAULT_STREAM_QUALITY = STREAM_QUALITY_HD
 
 CONF_TERM_ID = "term_id"
 CONF_KASA_REFRESH_TOKEN = "kasa_refresh_token"

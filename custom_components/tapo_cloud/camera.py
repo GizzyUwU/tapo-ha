@@ -33,10 +33,23 @@ RECONNECT_DELAYS = (5, 15, 30)
 MAX_PART_SIZE = 64 << 20
 READ_LIMIT = 1 << 20
 
-PREVIEW_REQUEST = (
-    '{"type":"request","seq":1,"params":{"preview":'
-    '{"audio":["default"],"channels":[0],"resolutions":["HD"]},"method":"get"}}'
-)
+def _preview_request(resolution: str) -> str:
+    """The control frame that starts a live preview in the given resolution."""
+    return json.dumps(
+        {
+            "type": "request",
+            "seq": 1,
+            "params": {
+                "preview": {
+                    "audio": ["default"],
+                    "channels": [0],
+                    "resolutions": [resolution],
+                },
+                "method": "get",
+            },
+        },
+        separators=(",", ":"),
+    )
 
 
 class _PipeProtocol(asyncio.streams.FlowControlMixin, asyncio.Protocol):
@@ -201,6 +214,11 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
         self._pipe_transport: asyncio.WriteTransport | None = None
         self._pipe_protocol: asyncio.streams.FlowControlMixin | None = None
         self._relay_task: asyncio.Task | None = None
+        self._unregister_quality = (
+            coordinator.async_register_stream_quality_listener(
+                device_id, self._async_restart_relay
+            )
+        )
 
     @property
     def use_stream_for_stills(self) -> bool:
@@ -219,7 +237,18 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
 
     async def async_will_remove_from_hass(self) -> None:
         await super().async_will_remove_from_hass()
+        self._unregister_quality()
         await self._async_stop_relay()
+
+    async def _async_restart_relay(self) -> None:
+        """Drop the current relay session so the next one uses the new quality."""
+        if self._relay_task is None or self._relay_task.done():
+            return
+        self._relay_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._relay_task
+        self._relay_task = None
+        await self._async_ensure_relay()
 
     async def _async_stop_relay(self) -> None:
         if self._relay_task is not None:
@@ -335,7 +364,13 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             writer.write(
                 _relay_head(relay, track_id, request_path, host, term_id).encode()
             )
-            writer.write(_control_frame(PREVIEW_REQUEST))
+            writer.write(
+                _control_frame(
+                    _preview_request(
+                        self.coordinator.stream_quality_for(device.device_id)
+                    )
+                )
+            )
             await writer.drain()
             status = await _read_status(reader)
             await _read_headers(reader)

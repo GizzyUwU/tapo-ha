@@ -79,6 +79,11 @@
       "live_view": {
         "name": "Live view"
       }
+    },
+    "select": {
+      "stream_quality": {
+        "name": "Stream quality"
+      }
     }
   }
 }
