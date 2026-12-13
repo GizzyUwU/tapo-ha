@@ -13,6 +13,12 @@ Because commands travel device->cloud, control keeps working even when
 the device's local API is unreachable — e.g. after a firmware update
 switched the device to the (still unsupported) TPAP local protocol.
 
+The Tapo app also keeps device presence on its own app-server (the
+"NBU" service), which is the source of truth for shared cameras and
+doorbells: the account cloud can list them as offline while the app
+shows them online. That service is resolved per account and uses a
+bearer token instead of HMAC signing.
+
 Protocol details derived from the GPL-3.0 project
 https://github.com/piekstra/tplink-cloud-api
 """
@@ -55,6 +61,17 @@ PATH_LOGIN = "/api/v2/account/login"
 PATH_REFRESH = "/api/v2/account/refreshToken"
 PATH_MFA_LOGIN = "/api/v2/account/checkMFACodeAndLogin"
 PATH_TAPO_PASSTHROUGH = "/api/v2/common/passthrough"
+PATH_APP_SERVICE_URL = "/api/v2/common/getAppServiceUrl"
+
+# The Tapo app reads device presence from its own app-server (the "NBU"
+# service), not from the legacy account cloud: a shared camera/doorbell can
+# be listed there with status 0 while the app shows it online. This service
+# is resolved per account and uses a different auth style (see
+# _async_nbu_get). Decoded from the Tapo Android app.
+NBU_SERVICE_ID = "nbu.iot-app-server.app-v2"
+NBU_APP_VER = "3.20.753"
+NBU_PAGE_SIZE = 20
+NBU_MAX_PAGES = 50
 
 ERR_MFA_REQUIRED = -20677
 ERR_TOKEN_EXPIRED = -20651
@@ -173,6 +190,17 @@ def _is_tapo_device(device: dict[str, Any]) -> bool:
     """Whether the cloud typed this row as one of Tapo's own devices."""
     device_type = device.get("deviceType") or ""
     return device_type.upper().startswith("SMART.TAPO")
+
+
+def _coerce_status(value: Any) -> int | None:
+    """Read a status that the app-server may send as int or string."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.lstrip("-").isdigit():
+        return int(value)
+    return None
 
 
 def _prepare_device(device: dict[str, Any], cloud_type: str) -> None:
@@ -383,6 +411,87 @@ class TPLinkCloud:
             error_code=error_code,
         )
 
+    async def async_get_app_server_url(self) -> str:
+        """Resolve the Tapo app-server ("NBU") host for this account."""
+        envelope = await self._post(
+            self.host, PATH_APP_SERVICE_URL, {"serviceIds": [NBU_SERVICE_ID]}
+        )
+        error_code, error_message = _envelope_error(envelope)
+        if error_code != 0:
+            raise TPLinkCloudError(
+                error_message or f"getAppServiceUrl failed ({error_code})",
+                error_code=error_code,
+            )
+        urls = (envelope.get("result") or {}).get("serviceUrls") or {}
+        url = urls.get(NBU_SERVICE_ID)
+        if not isinstance(url, str) or not url:
+            raise TPLinkCloudError("Tapo app-server URL missing from the cloud answer")
+        return url
+
+    async def _nbu_get(
+        self, app_server_url: str, url_path: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """GET from the Tapo app-server (bare JSON, ``ut|`` bearer auth)."""
+        if not self.token:
+            raise TPLinkTokenExpiredError("No Tapo auth token")
+        headers = {
+            "Authorization": f"ut|{self.token}",
+            "app-cid": f"app:{self._app_type}:{self._term_id}",
+            "x-app-name": self._app_type,
+            "x-app-version": NBU_APP_VER,
+            "x-term-id": self._term_id,
+            "x-ospf": "Android 14",
+            "x-net-type": "wifi",
+            "x-strict": "0",
+            "x-locale": "en_US",
+            "User-Agent": f"{self._app_type}/{NBU_APP_VER}(Pixel/;Android 14)",
+        }
+        try:
+            async with self._session.get(
+                f"{app_server_url.rstrip('/')}{url_path}",
+                params=params,
+                headers=headers,
+                ssl=self._ssl,
+                timeout=REQUEST_TIMEOUT,
+            ) as response:
+                if response.status in (401, 403):
+                    raise TPLinkTokenExpiredError(
+                        "Tapo app-server rejected the token "
+                        f"(HTTP {response.status})"
+                    )
+                if response.status != 200:
+                    raise TPLinkCloudError(
+                        f"HTTP {response.status} from {url_path}: {response.reason}"
+                    )
+                return await response.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise TPLinkCloudError(
+                f"Connection error calling the Tapo app-server: {err}"
+            ) from err
+
+    async def async_get_things(self, app_server_url: str) -> list[dict[str, Any]]:
+        """List the devices the Tapo app sees, with its own online status."""
+        things: list[dict[str, Any]] = []
+        for page in range(NBU_MAX_PAGES):
+            payload = await self._nbu_get(
+                app_server_url,
+                "/v2/things",
+                {
+                    "page": page,
+                    "pageSize": NBU_PAGE_SIZE,
+                    "includePcDevice": "true",
+                    "includeKasaShareDevices": "true",
+                    "includeMatterDevice": "true",
+                    "includeExternalVendorDeviceInfo": "true",
+                },
+            )
+            data = payload.get("data") or []
+            things.extend(entry for entry in data if isinstance(entry, dict))
+            total = payload.get("total")
+            if not data or (isinstance(total, int) and len(things) >= total):
+                break
+        return things
+
     async def async_passthrough(
         self, app_server_url: str, device_id: str, request_data: dict[str, Any]
     ) -> dict[str, Any] | None:
@@ -436,6 +545,10 @@ class TPLinkCloudBridge:
         # Last device-list error per cloud, so a repeating failure is not
         # written as a WARNING on every poll.
         self._device_list_errors: dict[str, str] = {}
+        # Tapo app-server host and the last status-lookup error (that
+        # lookup is optional; failures must not break a Kasa-only setup).
+        self._nbu_host: str | None = None
+        self._things_error: str | None = None
 
     def cloud_for(self, cloud_type: str) -> TPLinkCloud:
         return self.tapo if cloud_type == "tapo" else self.kasa
@@ -545,6 +658,27 @@ class TPLinkCloudBridge:
                         device.get("deviceModel"),
                     )
 
+            # The legacy account clouds can both report a shared Tapo
+            # camera/doorbell as status 0 while the Tapo app shows it
+            # online. The app reads presence from its own app-server, so
+            # that is the status to trust for Tapo devices.
+            try:
+                things = await self.async_tapo_things()
+            except TPLinkCloudError as err:
+                self._log_things_failure(err)
+            else:
+                self._clear_things_failure()
+                for device in devices.values():
+                    thing = things.get(device.get("deviceId", ""))
+                    if thing is None or not _is_tapo_device(device):
+                        continue
+                    status = _coerce_status(thing.get("status"))
+                    if status is not None:
+                        device["status"] = status
+                    category = thing.get("category")
+                    if isinstance(category, str) and category:
+                        device["category"] = category
+
         return list(devices.values())
 
     def _log_device_list_failure(
@@ -560,6 +694,44 @@ class TPLinkCloudBridge:
 
     def _clear_device_list_failure(self, cloud_type: str) -> None:
         self._device_list_errors.pop(cloud_type, None)
+
+    async def async_tapo_things(self) -> dict[str, dict[str, Any]]:
+        """Devices as the Tapo app sees them, keyed by device id.
+
+        Shared devices can be listed by the legacy account cloud with
+        status 0 while the app shows them online; the app-server is where
+        that presence comes from.
+        """
+        if not self._nbu_host:
+            self._nbu_host = await self._async_call(
+                self.tapo, self.tapo.async_get_app_server_url
+            )
+        try:
+            things = await self._async_call(
+                self.tapo, lambda: self.tapo.async_get_things(self._nbu_host)
+            )
+        except TPLinkCloudError:
+            # The host is per account and may move; resolve it again on
+            # the next poll instead of failing forever.
+            self._nbu_host = None
+            raise
+        return {
+            thing["thingName"]: thing
+            for thing in things
+            if isinstance(thing.get("thingName"), str)
+        }
+
+    def _log_things_failure(self, err: TPLinkCloudError) -> None:
+        """Warn once per distinct app-server failure."""
+        message = str(err)
+        if self._things_error == message:
+            _LOGGER.debug("Tapo app-server status lookup still failing: %s", message)
+            return
+        self._things_error = message
+        _LOGGER.warning("Tapo app-server status lookup failed: %s", message)
+
+    def _clear_things_failure(self) -> None:
+        self._things_error = None
 
     async def async_device_request(
         self, device: dict[str, Any], request_data: dict[str, Any]

@@ -86,9 +86,8 @@ class CloudDevice:
         status = self.info.get("status")
         if status == STATUS_ONLINE:
             return True
-        # A status of 0 is not always the truth: TP-Link has listed
-        # devices (notably a shared Tapo doorbell) as offline while the
-        # passthrough answers them. A successful probe wins over the list.
+        # The account-cloud list is not always truthful for shared
+        # devices, so a successful probe still wins over a status of 0.
         return bool(self.reachable)
 
     @property
@@ -96,6 +95,24 @@ class CloudDevice:
         if self.sysinfo:
             return self.sysinfo.get("children") or []
         return []
+
+
+def _presence_only(device: CloudDevice) -> bool:
+    """Whether only presence can be read for this device.
+
+    Cameras and doorbells answer the Tapo app over its own app-server;
+    the legacy account-cloud passthrough reports them as "Device is
+    offline" even while the app shows them online. Their online state
+    comes from the status in ``info``, so there is no state to poll.
+    """
+    device_type = device.device_type.upper()
+    category = str(device.info.get("category") or "").lower()
+    return (
+        "CAMERA" in device_type
+        or "DOORBELL" in device_type
+        or "camera" in category
+        or "doorbell" in category
+    )
 
 
 def _normalize_emeter(raw: dict[str, Any]) -> dict[str, Any]:
@@ -180,6 +197,11 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         semaphore = asyncio.Semaphore(_MAX_CONCURRENCY)
 
         async def fetch_state(device: CloudDevice) -> None:
+            if _presence_only(device):
+                # Cameras and doorbells only answer the Tapo app-server.
+                # Legacy passthrough always reports them offline, so
+                # their presence is the status already in info.
+                return
             status = device.info.get("status")
             if status is not None and status != STATUS_ONLINE:
                 last = self._offline_probed_at.get(device.device_id)

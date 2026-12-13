@@ -25,6 +25,7 @@ def _bridge() -> TPLinkCloudBridge:
     bridge = TPLinkCloudBridge(MagicMock(), MagicMock(), "user", "pass", "term")
     bridge.kasa.token = "kasa-token"
     bridge.tapo.token = "tapo-token"
+    bridge.async_tapo_things = AsyncMock(return_value={})
     return bridge
 
 
@@ -158,6 +159,69 @@ async def test_kasa_only_tapo_device_is_routed_to_the_tapo_cloud() -> None:
     # The Kasa list's status is not this device's reachability: drop it so
     # the coordinator probes instead of skipping the doorbell forever.
     assert "status" not in devices[0]
+
+
+async def test_tapo_app_server_status_wins_for_shared_device() -> None:
+    """Both account clouds say 0; the Tapo app's own view says online."""
+    bridge = _bridge()
+    row = {
+        "deviceId": "doorbell",
+        "deviceType": "SMART.TAPODOORBELL",
+        "alias": "TD21",
+        "deviceModel": "TD21",
+        "status": 0,
+    }
+    bridge.kasa.async_get_device_list = AsyncMock(return_value=[dict(row)])
+    bridge.tapo.async_get_device_list = AsyncMock(return_value=[dict(row)])
+    bridge.async_tapo_things = AsyncMock(
+        return_value={
+            "doorbell": {
+                "thingName": "doorbell",
+                "status": 1,
+                "category": "tapodoorbell",
+            }
+        }
+    )
+
+    devices = await bridge.async_get_devices()
+
+    assert devices[0]["status"] == 1
+    assert devices[0]["category"] == "tapodoorbell"
+
+
+async def test_app_server_failure_keeps_cloud_status_and_warns_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The app-server lookup is optional; the account-cloud status still works."""
+    bridge = _bridge()
+    bridge.kasa.async_get_device_list = AsyncMock(return_value=[])
+    bridge.tapo.async_get_device_list = AsyncMock(
+        return_value=[
+            {
+                "deviceId": "doorbell",
+                "deviceType": "SMART.TAPODOORBELL",
+                "alias": "TD21",
+                "deviceModel": "TD21",
+                "status": 0,
+            }
+        ]
+    )
+    bridge.async_tapo_things = AsyncMock(
+        side_effect=TPLinkCloudError("HTTP 500 from the Tapo app-server")
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.tapo_cloud.api"):
+        first = await bridge.async_get_devices()
+        second = await bridge.async_get_devices()
+
+    assert first[0]["status"] == 0
+    assert second[0]["status"] == 0
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "app-server" in record.getMessage()
+    ]
+    assert len(warnings) == 1
 
 
 def test_repeated_device_list_failure_warns_once(

@@ -27,6 +27,52 @@ def _bridge(devices: list[dict]) -> MagicMock:
     return bridge
 
 
+async def test_camera_presence_comes_from_status_not_passthrough() -> None:
+    """Cameras/doorbells do not answer legacy passthrough; do not probe."""
+    bridge = _bridge(
+        [
+            {
+                "deviceId": "doorbell",
+                "alias": "TD21",
+                "deviceModel": "TD21",
+                "deviceType": "SMART.TAPODOORBELL",
+                "cloud_type": "tapo",
+                "status": 1,
+                "category": "tapodoorbell",
+            }
+        ]
+    )
+    bridge.async_device_request = AsyncMock()
+
+    devices = await TapoCloudCoordinator._async_update_data(_coordinator(bridge))
+
+    bridge.async_device_request.assert_not_called()
+    assert devices["doorbell"].online
+
+
+async def test_camera_listed_offline_is_not_probed() -> None:
+    """Passthrough can never answer a camera, so it is not worth calling."""
+    bridge = _bridge(
+        [
+            {
+                "deviceId": "doorbell",
+                "alias": "TD21",
+                "deviceModel": "TD21",
+                "deviceType": "SMART.TAPODOORBELL",
+                "cloud_type": "tapo",
+                "status": 0,
+                "category": "tapodoorbell",
+            }
+        ]
+    )
+    bridge.async_device_request = AsyncMock()
+
+    devices = await TapoCloudCoordinator._async_update_data(_coordinator(bridge))
+
+    bridge.async_device_request.assert_not_called()
+    assert not devices["doorbell"].online
+
+
 async def test_device_listed_offline_is_probed_and_becomes_online(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
