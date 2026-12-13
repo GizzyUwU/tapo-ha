@@ -49,7 +49,7 @@ This gives you a live inventory of which devices the TPAP rollout has claimed so
 ### Via HACS (recommended)
 
 1. In HACS, open **⋮ → Custom repositories**.
-2. Add `https://github.com/HallyAus/Tapo` with category **Integration**.
+2. Add `https://github.com/GizzyUwU/tapo-ha` with category **Integration**.
 3. Install **Tapo & Kasa Cloud Bridge** and restart Home Assistant.
 
 ### Manual

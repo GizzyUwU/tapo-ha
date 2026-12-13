@@ -1,13 +1,13 @@
 {
   "domain": "tapo_cloud",
   "name": "Tapo & Kasa Cloud Bridge",
-  "codeowners": ["@HallyAus"],
+  "codeowners": ["@GizzyUwU"],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://github.com/HallyAus/Tapo",
+  "documentation": "https://github.com/GizzyUwU/tapo-ha",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/HallyAus/Tapo/issues",
+  "issue_tracker": "https://github.com/GizzyUwU/tapo-ha/issues",
   "loggers": ["custom_components.tapo_cloud"],
   "requirements": [],
   "version": "1.2.0"
