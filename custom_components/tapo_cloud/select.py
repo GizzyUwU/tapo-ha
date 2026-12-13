@@ -10,6 +10,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN, STREAM_QUALITIES
+
+# User-facing labels; the relay itself only knows HD and VGA.
+QUALITY_LABELS = {"HD": "HD (1296p)", "VGA": "VGA (360p)"}
+QUALITY_VALUES = {label: value for value, label in QUALITY_LABELS.items()}
 from .coordinator import TapoCloudCoordinator
 from .entity import TapoCloudEntity
 
@@ -40,7 +44,9 @@ async def async_setup_entry(
 class TapoCloudStreamQuality(TapoCloudEntity, SelectEntity, RestoreEntity):
     """HD or VGA resolution for the camera's relay live view."""
 
-    _attr_options: ClassVar[list[str]] = list(STREAM_QUALITIES)
+    _attr_options: ClassVar[list[str]] = [
+        QUALITY_LABELS[quality] for quality in STREAM_QUALITIES
+    ]
     _attr_translation_key = "stream_quality"
     _attr_icon = "mdi:video-high-definition"
 
@@ -52,15 +58,21 @@ class TapoCloudStreamQuality(TapoCloudEntity, SelectEntity, RestoreEntity):
 
     @property
     def current_option(self) -> str:
-        return self.coordinator.stream_quality_for(self._device_id)
+        return QUALITY_LABELS[
+            self.coordinator.stream_quality_for(self._device_id)
+        ]
 
     async def async_select_option(self, option: str) -> None:
-        await self.coordinator.async_set_stream_quality(self._device_id, option)
+        await self.coordinator.async_set_stream_quality(
+            self._device_id, QUALITY_VALUES[option]
+        )
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         if (
             state := await self.async_get_last_state()
-        ) and state.state in self.options:
+        ) and state.state in QUALITY_VALUES:
             # The relay reads this when its next session starts.
-            self.coordinator.stream_quality[self._device_id] = state.state
+            self.coordinator.stream_quality[self._device_id] = QUALITY_VALUES[
+                state.state
+            ]

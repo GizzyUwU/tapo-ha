@@ -1,11 +1,13 @@
-"""Binary sensor platform: cloud connectivity for every account device."""
+"""Binary sensor platform: cloud connectivity and camera state."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
+    BinarySensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -17,6 +19,34 @@ from .discovery import LOCALLY_SUPPORTED
 from .entity import TapoCloudEntity
 
 
+@dataclass(frozen=True, kw_only=True)
+class TapoCloudShadowSensorDescription(BinarySensorEntityDescription):
+    """Describes one boolean reported in the device shadow."""
+
+    shadow_key: str
+
+
+SHADOW_SENSORS: tuple[TapoCloudShadowSensorDescription, ...] = (
+    TapoCloudShadowSensorDescription(
+        key="battery_charging",
+        translation_key="battery_charging",
+        device_class=BinarySensorDeviceClass.BATTERY_CHARGING,
+        shadow_key="batteryCharging",
+    ),
+    TapoCloudShadowSensorDescription(
+        key="low_battery",
+        translation_key="low_battery",
+        device_class=BinarySensorDeviceClass.BATTERY,
+        shadow_key="at_low_battery",
+    ),
+    TapoCloudShadowSensorDescription(
+        key="sd_card",
+        translation_key="sd_card",
+        shadow_key="sdStatus",
+    ),
+)
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -24,15 +54,28 @@ async def async_setup_entry(
 ) -> None:
     coordinator: TapoCloudCoordinator = hass.data[DOMAIN][entry.entry_id]
     known: set[str] = set()
+    known_shadow: set[str] = set()
 
     @callback
     def _sync_entities() -> None:
-        new_entities = [
+        new_entities: list[BinarySensorEntity] = [
             TapoCloudConnectivitySensor(coordinator, device_id)
             for device_id in (coordinator.data or {})
             if device_id not in known
         ]
         known.update(entity._device_id for entity in new_entities)
+        for device_id, device in (coordinator.data or {}).items():
+            reported = (device.shadow or {}).get("reported") or {}
+            if not device.is_camera:
+                continue
+            for description in SHADOW_SENSORS:
+                unique_key = f"{device_id}_{description.key}"
+                if unique_key in known_shadow or description.shadow_key not in reported:
+                    continue
+                known_shadow.add(unique_key)
+                new_entities.append(
+                    TapoCloudShadowSensor(coordinator, device_id, description)
+                )
         if new_entities:
             async_add_entities(new_entities)
 
@@ -96,3 +139,28 @@ class TapoCloudConnectivitySensor(TapoCloudEntity, BinarySensorEntity):
                 }
             )
         return attrs
+
+
+class TapoCloudShadowSensor(TapoCloudEntity, BinarySensorEntity):
+    """One boolean from the cloud device shadow (battery, SD card, ...)."""
+
+    entity_description: TapoCloudShadowSensorDescription
+
+    def __init__(
+        self,
+        coordinator: TapoCloudCoordinator,
+        device_id: str,
+        description: TapoCloudShadowSensorDescription,
+    ) -> None:
+        super().__init__(coordinator, device_id)
+        self.entity_description = description
+        self._attr_unique_id = f"{device_id}_{description.key}"
+
+    @property
+    def is_on(self) -> bool | None:
+        device = self.device
+        if device is None:
+            return None
+        reported = (device.shadow or {}).get("reported") or {}
+        value = reported.get(self.entity_description.shadow_key)
+        return bool(value) if value is not None else None

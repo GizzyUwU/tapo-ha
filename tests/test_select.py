@@ -14,10 +14,10 @@ def test_quality_select_reads_and_sets_the_coordinator_value() -> None:
     coordinator.async_set_stream_quality = AsyncMock()
     entity = TapoCloudStreamQuality(coordinator, "doorbell")
 
-    assert entity.current_option == "HD"
-    assert list(entity.options) == ["HD", "VGA"]
+    assert entity.current_option == "HD (1296p)"
+    assert list(entity.options) == ["HD (1296p)", "VGA (360p)"]
 
-    asyncio.run(entity.async_select_option("VGA"))
+    asyncio.run(entity.async_select_option("VGA (360p)"))
     coordinator.async_set_stream_quality.assert_awaited_once_with("doorbell", "VGA")
 
 

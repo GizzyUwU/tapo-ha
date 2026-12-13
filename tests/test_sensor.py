@@ -38,3 +38,22 @@ def test_battery_sensor_without_a_shadow_is_unknown() -> None:
     entity = TapoCloudBatterySensor(coordinator, "doorbell")
 
     assert entity.native_value is None
+
+
+def test_shadow_binary_sensor_reads_reported_state() -> None:
+    from custom_components.tapo_cloud.binary_sensor import (
+        SHADOW_SENSORS,
+        TapoCloudShadowSensor,
+    )
+
+    device = CloudDevice(
+        info={"deviceId": "doorbell"},
+        shadow={"reported": {"batteryCharging": True, "sdStatus": False}},
+    )
+    coordinator = MagicMock()
+    coordinator.data = {"doorbell": device}
+    charging = next(d for d in SHADOW_SENSORS if d.key == "battery_charging")
+    sd_card = next(d for d in SHADOW_SENSORS if d.key == "sd_card")
+
+    assert TapoCloudShadowSensor(coordinator, "doorbell", charging).is_on is True
+    assert TapoCloudShadowSensor(coordinator, "doorbell", sd_card).is_on is False

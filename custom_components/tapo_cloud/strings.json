@@ -46,6 +46,15 @@
     "binary_sensor": {
       "cloud_connection": {
         "name": "Cloud connection"
+      },
+      "battery_charging": {
+        "name": "Battery charging"
+      },
+      "low_battery": {
+        "name": "Low battery"
+      },
+      "sd_card": {
+        "name": "SD card"
       }
     },
     "sensor": {
