@@ -69,6 +69,11 @@
       "detection": {
         "name": "Detection"
       }
+    },
+    "image": {
+      "last_event": {
+        "name": "Last event snapshot"
+      }
     }
   }
 }

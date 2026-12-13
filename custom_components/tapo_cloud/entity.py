@@ -18,6 +18,26 @@ def _format_mac(raw_mac: str | None) -> str | None:
     return ":".join(mac[i : i + 2] for i in range(0, 12, 2))
 
 
+def build_device_info(
+    device_id: str, device: CloudDevice | None
+) -> DeviceInfo | None:
+    """Describe a cloud device for the Home Assistant device registry."""
+    if device is None:
+        return None
+    info = DeviceInfo(
+        identifiers={(DOMAIN, device_id)},
+        manufacturer="TP-Link",
+        model=device.model,
+        name=device.alias,
+        sw_version=device.info.get("fwVer"),
+        hw_version=device.info.get("deviceHwVer"),
+    )
+    mac = _format_mac(device.info.get("deviceMac"))
+    if mac:
+        info["connections"] = {(CONNECTION_NETWORK_MAC, mac)}
+    return info
+
+
 class TapoCloudEntity(CoordinatorEntity[TapoCloudCoordinator]):
     """Entity tied to one cloud device."""
 
@@ -38,18 +58,4 @@ class TapoCloudEntity(CoordinatorEntity[TapoCloudCoordinator]):
 
     @property
     def device_info(self) -> DeviceInfo | None:
-        device = self.device
-        if device is None:
-            return None
-        info = DeviceInfo(
-            identifiers={(DOMAIN, self._device_id)},
-            manufacturer="TP-Link",
-            model=device.model,
-            name=device.alias,
-            sw_version=device.info.get("fwVer"),
-            hw_version=device.info.get("deviceHwVer"),
-        )
-        mac = _format_mac(device.info.get("deviceMac"))
-        if mac:
-            info["connections"] = {(CONNECTION_NETWORK_MAC, mac)}
-        return info
+        return build_device_info(self._device_id, self.device)

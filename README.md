@@ -25,7 +25,7 @@ This has hit P100/P105/P110 plugs, P300 strips, wall switches, KH100 hubs, and m
 | Power strips (HS300, KP303, KP400, EP40, …) | One switch per outlet |
 | Bulbs (L510/L530, KL series, …) | Light (brightness, color, and color temperature where supported) |
 | Energy-monitoring devices (P110/P115, HS110, KP115/KP125, …) | Power, voltage, current, total energy sensors |
-| **Cameras & doorbells** (Tapo) | Doorbell and detection event entities, from the app's notification history |
+| **Cameras & doorbells** (Tapo) | Doorbell and detection event entities, plus a snapshot image of the latest event, from the app's notification history |
 | **Every device on the account** (incl. hubs, cameras, vacuums) | Cloud connectivity binary sensor |
 
 Camera and doorbell detections are read from the Tapo app's notification history, which is the only cloud-side event source: the device event log is empty for shared cameras, and live view is not exposed by the cloud at all (the app streams over the local media port or TP-Link's P2P relay). A doorbell gets a `Doorbell` event entity (`ring`/`missed`) and every camera a `Detection` entity (`person`, `motion`, `pet`, `vehicle`, `package`, …). Each event carries the app's message, timestamp, snapshot URL and cloud-video flag as attributes. The first poll after startup only seeds the history, so old detections are never replayed into automations.

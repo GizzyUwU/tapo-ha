@@ -8,6 +8,7 @@ DOMAIN = "tapo_cloud"
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
     Platform.EVENT,
+    Platform.IMAGE,
     Platform.LIGHT,
     Platform.SENSOR,
     Platform.SWITCH,

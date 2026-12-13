@@ -235,6 +235,9 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         # Camera/doorbell events new since the previous refresh. Event
         # entities consume this list once per coordinator update.
         self.notifications: list[CloudNotification] = []
+        # Newest notification carrying a snapshot per device, kept across
+        # refreshes for the snapshot image entity.
+        self.last_snapshot: dict[str, CloudNotification] = {}
         self._seen_notifications: deque[str] = deque(maxlen=NOTIFICATION_HISTORY)
         self._seen_notification_keys: set[str] = set()
         self._notification_total = 0
@@ -428,10 +431,11 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                     if not isinstance(raw, dict):
                         continue
                     notification = CloudNotification.from_raw(raw)
-                    if (
-                        notification is None
-                        or notification.key in self._seen_notification_keys
-                    ):
+                    if notification is None:
+                        continue
+                    if notification.image_url:
+                        self.last_snapshot[notification.device_id] = notification
+                    if notification.key in self._seen_notification_keys:
                         continue
                     self._remember_notification(notification.key)
                     if self._notifications_seeded:

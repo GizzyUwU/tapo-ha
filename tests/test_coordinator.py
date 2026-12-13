@@ -31,6 +31,7 @@ def _notification_coordinator(bridge: MagicMock) -> TapoCloudCoordinator:
     coordinator = object.__new__(TapoCloudCoordinator)
     coordinator.bridge = bridge
     coordinator.notifications = []
+    coordinator.last_snapshot = {}
     coordinator._seen_notifications = deque(maxlen=10)
     coordinator._seen_notification_keys = set()
     coordinator._notification_total = 0
@@ -55,6 +56,7 @@ def _notification(
             "deviceId": device_id,
             "msgType": msg_type,
             "hasCloudVideo": "true",
+            "imgUrl": "https://example.invalid/snapshot.jpeg",
         },
     }
 
@@ -278,6 +280,8 @@ async def test_first_notification_poll_only_seeds_history() -> None:
         "old-1:Motion:1797000000000",
         "old-2:PersonDetected:1797000000000",
     }
+    # The snapshot image entity still gets the newest picture.
+    assert coordinator.last_snapshot["doorbell"].msg_type == "PersonDetected"
 
 
 async def test_new_notifications_are_reported_once() -> None:
