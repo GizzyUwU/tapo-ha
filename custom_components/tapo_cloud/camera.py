@@ -25,6 +25,7 @@ CLIENT_BOUNDARY = "--client-stream-boundary--"
 DEVICE_BOUNDARY = "--device-stream-boundary--"
 # Seconds without a media part before the relay is considered finished.
 IDLE_TIMEOUT = 15.0
+PIPE_DRAIN_TIMEOUT = 30.0
 MAX_PART_SIZE = 64 << 20
 READ_LIMIT = 1 << 20
 
@@ -60,15 +61,22 @@ def _relay_head(
     term_id: str,
 ) -> str:
     """The HTTP head that opens a relay media session."""
-    fields = (host, request_path, relay["relayToken"], track_id, term_id)
+    keep_relay = relay.get("preConnIdleTime")
+    if not isinstance(keep_relay, int) or keep_relay <= 0:
+        keep_relay = 3600
+    cookie = relay.get("elbCookie")
+    if not isinstance(cookie, str):
+        cookie = ""
+    fields = (host, request_path, relay["relayToken"], track_id, term_id, cookie)
     if any("\r" in value or "\n" in value for value in fields):
         raise ValueError("Relay parameters contain control characters")
+    cookie_line = f"Cookie: {cookie}\r\n" if cookie else ""
     return (
         f"POST {request_path} HTTP/1.1\r\n"
         f"Host: {host}\r\n"
         "User-Agent: Client=TP-Link_Tapo_Android Android 3.20.753/1.3\r\n"
         "Accept: */*\r\n"
-        "Keep-Relay: 3600\r\n"
+        f"Keep-Relay: {keep_relay}\r\n"
         f"Content-Type: multipart/mixed;boundary={CLIENT_BOUNDARY}\r\n"
         "Content-Length: 9223372036854775807\r\n"
         f"X-token: {relay['relayToken']}\r\n"
@@ -79,7 +87,8 @@ def _relay_head(
         "X-Pull-Mode: 2\r\n"
         "X-Compete: 1\r\n"
         "X-Version: 2.0\r\n"
-        "X-Arrive-Latency: 200\r\n"
+        "X-Arrive-Latency: 0\r\n"
+        f"{cookie_line}"
         "\r\n"
     )
 
@@ -188,7 +197,8 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
         self._attr_unique_id = f"{device_id}_camera"
         self._ssl_context = ssl_context
         self._read_fd: int | None = None
-        self._pipe_writer: asyncio.StreamWriter | None = None
+        self._pipe_transport: asyncio.WriteTransport | None = None
+        self._pipe_protocol: asyncio.streams.FlowControlMixin | None = None
         self._relay_task: asyncio.Task | None = None
 
     @property
@@ -216,45 +226,53 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             with contextlib.suppress(asyncio.CancelledError):
                 await self._relay_task
             self._relay_task = None
-        if self._pipe_writer is not None:
-            self._pipe_writer.close()
-            self._pipe_writer = None
+        if self._pipe_transport is not None:
+            self._pipe_transport.close()
+            self._pipe_transport = None
         if self._read_fd is not None:
             with contextlib.suppress(OSError):
                 os.close(self._read_fd)
             self._read_fd = None
 
     async def _async_ensure_relay(self) -> None:
+        """Start the relay writer, keeping one pipe for the entity's lifetime.
+
+        Home Assistant's stream worker inherits the read end, so the pipe
+        must not be replaced while the entity lives: a new fd number would
+        leave the worker reading a closed one. A finished relay is simply
+        restarted into the same pipe.
+        """
+        loop = asyncio.get_running_loop()
+        if self._read_fd is None:
+            read_fd, write_fd = os.pipe()
+            os.set_inheritable(read_fd, True)
+            transport, protocol = await loop.connect_write_pipe(
+                lambda: _PipeProtocol(loop), os.fdopen(write_fd, "wb")
+            )
+            self._read_fd = read_fd
+            self._pipe_transport = transport
+            self._pipe_protocol = protocol
         if self._relay_task is not None and not self._relay_task.done():
             return
-        loop = asyncio.get_running_loop()
-        read_fd, write_fd = os.pipe()
-        os.set_inheritable(read_fd, True)
-        transport, protocol = await loop.connect_write_pipe(
-            lambda: _PipeProtocol(loop), os.fdopen(write_fd, "wb")
+        writer = asyncio.StreamWriter(
+            self._pipe_transport, self._pipe_protocol, None, loop
         )
-        old_fd = self._read_fd
-        self._read_fd = read_fd
-        if old_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(old_fd)
-        self._pipe_writer = asyncio.StreamWriter(transport, protocol, None, loop)
-        self._relay_task = loop.create_task(self._async_relay(self._pipe_writer))
+        self._relay_task = loop.create_task(self._async_relay(writer))
 
     async def _async_relay(self, writer: asyncio.StreamWriter) -> None:
         """Write relay media into the pipe until the session ends."""
         try:
             async for payload in self._async_media_parts():
                 writer.write(payload)
-                await writer.drain()
+                # A consumer that stopped reading must not wedge the relay
+                # forever; a live stream drains continuously.
+                await asyncio.wait_for(writer.drain(), PIPE_DRAIN_TIMEOUT)
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001 - a stream failure is not fatal
-            _LOGGER.debug("Live view for %s ended: %s", self.entity_id, err)
-        finally:
-            writer.close()
-            with contextlib.suppress(Exception):
-                await writer.wait_closed()
+            _LOGGER.info("Live view for %s ended: %s", self.entity_id, err)
+        else:
+            _LOGGER.debug("Live view for %s ended", self.entity_id)
 
     async def _async_media_parts(self) -> AsyncIterator[bytes]:
         """Yield MPEG-TS parts from one relay live-view session."""
@@ -278,6 +296,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             server_hostname=host,
             limit=READ_LIMIT,
         )
+        _LOGGER.debug("Live view connected for %s", self.entity_id)
         try:
             writer.write(
                 _relay_head(relay, track_id, request_path, host, term_id).encode()
@@ -287,7 +306,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             status = await _read_status(reader)
             await _read_headers(reader)
             if status != 200:
-                _LOGGER.debug(
+                _LOGGER.warning(
                     "Cloud relay answered HTTP %s for %s", status, self.entity_id
                 )
                 return
@@ -307,7 +326,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
                         )
                         return
         except (TimeoutError, asyncio.IncompleteReadError, OSError) as err:
-            _LOGGER.debug("Live view stream ended for %s: %s", self.entity_id, err)
+            _LOGGER.info("Live view stream ended for %s: %s", self.entity_id, err)
         finally:
             writer.close()
             with contextlib.suppress(Exception):

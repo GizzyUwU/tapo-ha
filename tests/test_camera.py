@@ -36,7 +36,21 @@ def test_relay_head_carries_the_session_token() -> None:
     assert "Host: relay.example\r\n" in head
     assert "X-token: token=x;tokenType=cipcAuthToken\r\n" in head
     assert "X-Track-Id: preview-device\r\n" in head
+    assert "Keep-Relay: 3600\r\n" in head
+    assert "Cookie:" not in head
     assert head.endswith("\r\n\r\n")
+
+
+def test_relay_head_uses_the_cloud_session_cookie() -> None:
+    relay = {
+        **RELAY,
+        "elbCookie": "AWSELB=abc",
+        "preConnIdleTime": 120,
+    }
+    head = _relay_head(relay, "preview-device", "/rs", "relay.example", "term")
+
+    assert "Cookie: AWSELB=abc\r\n" in head
+    assert "Keep-Relay: 120\r\n" in head
 
 
 def test_relay_head_rejects_control_characters() -> None:
