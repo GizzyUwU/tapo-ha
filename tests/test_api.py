@@ -155,6 +155,9 @@ async def test_kasa_only_tapo_device_is_routed_to_the_tapo_cloud() -> None:
 
     assert devices[0]["cloud_type"] == "tapo"
     assert devices[0]["appServerUrl"] == bridge.tapo.host
+    # The Kasa list's status is not this device's reachability: drop it so
+    # the coordinator probes instead of skipping the doorbell forever.
+    assert "status" not in devices[0]
 
 
 def test_repeated_device_list_failure_warns_once(

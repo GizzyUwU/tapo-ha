@@ -532,6 +532,18 @@ class TPLinkCloudBridge:
                 if device["cloud_type"] == "kasa" and _is_tapo_device(device):
                     _prepare_device(device, "tapo")
                     device["appServerUrl"] = self.tapo.host
+                    # The Kasa cloud cannot report reachability for a Tapo
+                    # device it merely lists for the account: a shared
+                    # doorbell shows status 0 even while the Tapo cloud
+                    # answers it. Nobody knows its status, so drop it and
+                    # let the coordinator probe instead of skipping.
+                    device.pop("status", None)
+                    _LOGGER.debug(
+                        "Device %s (%s) is listed only via the Kasa cloud; "
+                        "probing it through the Tapo cloud",
+                        device.get("alias") or device.get("deviceName"),
+                        device.get("deviceModel"),
+                    )
 
         return list(devices.values())
 

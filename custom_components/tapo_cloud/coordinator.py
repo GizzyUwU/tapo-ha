@@ -5,6 +5,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
+from time import monotonic
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -38,6 +39,12 @@ _LOGGER = logging.getLogger(__name__)
 # Limit concurrent cloud requests per refresh cycle.
 _MAX_CONCURRENCY = 6
 
+# How often to re-probe a device the cloud lists as offline. Trusting the
+# list status alone can hide a device that answers passthrough anyway
+# (seen with a shared Tapo doorbell); probing every poll would hammer the
+# cloud for devices that genuinely are off.
+OFFLINE_PROBE_INTERVAL = 300.0
+
 SYSINFO_REQUEST = {"system": {"get_sysinfo": None}}
 EMETER_REQUEST = {"emeter": {"get_realtime": {}}}
 
@@ -51,6 +58,9 @@ class CloudDevice:
     emeter: dict[str, Any] | None = None
     emeter_supported: bool | None = None
     local: LocalInfo | None = None
+    # Set by the last passthrough probe. Only used when the device list
+    # carries no status (a Tapo device listed by the Kasa cloud).
+    reachable: bool | None = None
 
     @property
     def device_id(self) -> str:
@@ -73,7 +83,13 @@ class CloudDevice:
 
     @property
     def online(self) -> bool:
-        return self.info.get("status") == STATUS_ONLINE
+        status = self.info.get("status")
+        if status == STATUS_ONLINE:
+            return True
+        # A status of 0 is not always the truth: TP-Link has listed
+        # devices (notably a shared Tapo doorbell) as offline while the
+        # passthrough answers them. A successful probe wins over the list.
+        return bool(self.reachable)
 
     @property
     def children(self) -> list[dict[str, Any]]:
@@ -122,6 +138,9 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         self.entry = entry
         self.bridge = bridge
         self._emeter_support: dict[str, bool] = {}
+        # When a device listed as offline was last probed, so genuinely
+        # offline devices are not hammered every poll.
+        self._offline_probed_at: dict[str, float] = {}
 
     async def _async_update_data(self) -> dict[str, CloudDevice]:
         probe_enabled = self.entry.options.get(CONF_LOCAL_PROBE, DEFAULT_LOCAL_PROBE)
@@ -139,29 +158,57 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                 probe_task.cancel()
             raise UpdateFailed(f"TP-Link cloud unreachable: {err}") from err
 
-        devices = {
-            raw["deviceId"]: CloudDevice(info=raw)
-            for raw in raw_devices
-            if raw.get("deviceId")
-        }
+        previous_devices = self.data or {}
+        now = monotonic()
+        devices: dict[str, CloudDevice] = {}
+        for raw in raw_devices:
+            device_id = raw.get("deviceId")
+            if not device_id:
+                continue
+            device = CloudDevice(info=raw)
+            previous = previous_devices.get(device_id)
+            if previous is not None:
+                # Carry the last probe forward: a device listed offline is
+                # only re-probed every OFFLINE_PROBE_INTERVAL seconds.
+                device.sysinfo = previous.sysinfo
+                device.emeter = previous.emeter
+                device.emeter_supported = previous.emeter_supported
+                device.reachable = previous.reachable
+                device.local = previous.local
+            devices[device_id] = device
 
         semaphore = asyncio.Semaphore(_MAX_CONCURRENCY)
 
         async def fetch_state(device: CloudDevice) -> None:
-            if not device.online:
+            status = device.info.get("status")
+            if status is not None and status != STATUS_ONLINE:
+                last = self._offline_probed_at.get(device.device_id)
+                if last is not None and now - last < OFFLINE_PROBE_INTERVAL:
+                    _LOGGER.debug(
+                        "Skipping %s (%s) via %s: status %r, probed %.0fs ago",
+                        device.alias,
+                        device.model,
+                        device.info.get("cloud_type", "kasa"),
+                        status,
+                        now - last,
+                    )
+                    return
+                self._offline_probed_at[device.device_id] = now
                 _LOGGER.debug(
-                    "Skipping %s (%s): cloud reports status %r, not online",
+                    "Probing %s (%s) via %s despite status %r",
                     device.alias,
                     device.model,
-                    device.info.get("status"),
+                    device.info.get("cloud_type", "kasa"),
+                    status,
                 )
-                return
             async with semaphore:
                 try:
                     response = await self.bridge.async_device_request(
                         device.info, SYSINFO_REQUEST
                     )
                 except TPLinkCloudError as err:
+                    device.reachable = False
+                    device.sysinfo = None
                     _LOGGER.debug(
                         "get_sysinfo failed for %s (%s) via %s: %s",
                         device.alias,
@@ -170,6 +217,7 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                         err,
                     )
                     return
+                device.reachable = bool(response)
                 if response:
                     device.sysinfo = (response.get("system") or {}).get("get_sysinfo")
                 await self._async_fetch_emeter(device)

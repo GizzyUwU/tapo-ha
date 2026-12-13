@@ -89,6 +89,7 @@ Protocol details were derived from the excellent GPL-3.0 [piekstra/tplink-cloud-
 - Requires an internet connection and TP-Link's cloud to be up.
 - Bulb color/color-temperature support depends on the device exposing the Kasa lighting service through the cloud; Tapo bulbs may be limited to on/off.
 - Hubs, sensors, cameras, and vacuums are presence-only (connectivity sensor, no control).
+- Battery-powered cameras and doorbells (e.g. Tapo TD21) sleep between events. TP-Link lists them with status `0` and answers passthrough with "Device is offline" (`-20571`) while asleep, so their connectivity sensor only turns on while they are awake. They are re-probed every five minutes.
 - TP-Link could change the cloud API at any time; this is an unofficial client.
 
 ## Credits & license
