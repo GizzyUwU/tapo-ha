@@ -163,9 +163,10 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                     )
                 except TPLinkCloudError as err:
                     _LOGGER.debug(
-                        "get_sysinfo failed for %s (%s): %s",
+                        "get_sysinfo failed for %s (%s) via %s: %s",
                         device.alias,
                         device.model,
+                        device.info.get("cloud_type", "kasa"),
                         err,
                     )
                     return

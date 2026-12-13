@@ -74,6 +74,13 @@ class TPLinkCloudError(Exception):
         super().__init__(message)
         self.error_code = error_code
 
+    def __str__(self) -> str:
+        """Include TP-Link's own code so logs can be diagnosed without guessing."""
+        message = super().__str__()
+        if self.error_code is None or str(self.error_code) in message:
+            return message
+        return f"{message} (code {self.error_code})"
+
 
 class TPLinkAuthError(TPLinkCloudError):
     """Wrong credentials or locked account."""
@@ -120,6 +127,60 @@ def _signing_headers(
             f"AccessKey={access_key}, Signature={signature}"
         ),
     }
+
+
+def _envelope_error(envelope: dict[str, Any]) -> tuple[int | None, str | None]:
+    """Return the error a v2 account answer really carries.
+
+    The cloud can answer ``error_code: 0`` while the failure sits inside
+    ``result`` as ``{"errorCode": ...|"<int>", "errorMsg": ...}``. Login,
+    MFA and refresh all do this. Reading only the top level leaves the
+    client with no token, and the next call is rejected as a malformed
+    request (-20104) instead of reporting the real problem.
+    """
+    result = envelope.get("result") or {}
+    inner_code = result.get("errorCode")
+    if inner_code is not None:
+        try:
+            code = int(inner_code)
+        except (TypeError, ValueError):
+            return None, result.get("errorMsg")
+        if code != 0:
+            return code, result.get("errorMsg")
+    return envelope.get("error_code"), envelope.get("msg")
+
+
+def _decode_alias(raw: str) -> str:
+    """Undo Tapo's base64 device names.
+
+    Tapo firmware reports aliases base64-encoded and the cloud passes them
+    through as-is, on both the Tapo list and the Kasa list (where Tapo
+    devices appear typed ``SMART.TAPO*``). A value that is valid base64 of
+    clean UTF-8 text is decoded; anything else is kept as typed.
+    """
+    if not raw or len(raw) % 4:
+        return raw
+    try:
+        decoded = base64.b64decode(raw, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return raw
+    if not decoded or any(ord(char) < 32 or ord(char) == 127 for char in decoded):
+        return raw
+    return decoded
+
+
+def _is_tapo_device(device: dict[str, Any]) -> bool:
+    """Whether the cloud typed this row as one of Tapo's own devices."""
+    device_type = device.get("deviceType") or ""
+    return device_type.upper().startswith("SMART.TAPO")
+
+
+def _prepare_device(device: dict[str, Any], cloud_type: str) -> None:
+    """Attach the source cloud and normalize a discovered Tapo name."""
+    device["cloud_type"] = cloud_type
+    alias = device.get("alias")
+    if isinstance(alias, str) and (cloud_type == "tapo" or _is_tapo_device(device)):
+        device["alias"] = _decode_alias(alias)
 
 
 class TPLinkCloud:
@@ -241,19 +302,22 @@ class TPLinkCloud:
             "terminalUUID": self._term_id,
         }
         envelope = await self._post(self.host, PATH_MFA_LOGIN, body, with_token=False)
-        error_code = envelope.get("error_code")
+        result = envelope.get("result") or {}
+        error_code, error_message = _envelope_error(envelope)
         if error_code != 0:
             raise TPLinkAuthError(
-                envelope.get("msg") or f"MFA verification failed ({error_code})",
+                error_message or f"MFA verification failed ({error_code})",
                 error_code=error_code,
             )
-        self._store_tokens(envelope.get("result") or {})
+        self._store_tokens(result)
+        self._require_token("MFA login")
 
     def _handle_login_result(self, envelope: dict[str, Any]) -> None:
-        error_code = envelope.get("error_code")
         result = envelope.get("result") or {}
+        error_code, error_message = _envelope_error(envelope)
         if error_code == 0:
             self._store_tokens(result)
+            self._require_token("Login")
             return
         if error_code == ERR_MFA_REQUIRED:
             raise TPLinkMFARequiredError(
@@ -261,11 +325,20 @@ class TPLinkCloud:
             )
         if error_code in (ERR_WRONG_CREDENTIALS, ERR_ACCOUNT_LOCKED):
             raise TPLinkAuthError(
-                envelope.get("msg") or "Authentication failed", error_code=error_code
+                error_message or "Authentication failed", error_code=error_code
             )
         raise TPLinkCloudError(
-            envelope.get("msg") or f"Login failed ({error_code})", error_code=error_code
+            error_message or f"Login failed ({error_code})", error_code=error_code
         )
+
+    def _require_token(self, action: str) -> None:
+        """Refuse to continue with a token the cloud never gave us.
+
+        Without this, a "successful" login that carried no token turned
+        every later request into -20104 "Parameter doesn't exist".
+        """
+        if not self.token:
+            raise TPLinkCloudError(f"{action} returned no auth token")
 
     def _store_tokens(self, result: dict[str, Any]) -> None:
         self.token = result.get("token")
@@ -281,9 +354,11 @@ class TPLinkCloud:
             "terminalUUID": self._term_id,
         }
         envelope = await self._post(self.host, PATH_REFRESH, body, with_token=False)
-        error_code = envelope.get("error_code")
+        result = envelope.get("result") or {}
+        error_code, error_message = _envelope_error(envelope)
         if error_code == 0:
-            self._store_tokens(envelope.get("result") or {})
+            self._store_tokens(result)
+            self._require_token("Token refresh")
             return
         if error_code == ERR_REFRESH_TOKEN_EXPIRED:
             self.refresh_token = None
@@ -291,7 +366,7 @@ class TPLinkCloud:
                 "Refresh token expired", error_code=error_code
             )
         raise TPLinkCloudError(
-            envelope.get("msg") or f"Token refresh failed ({error_code})",
+            error_message or f"Token refresh failed ({error_code})",
             error_code=error_code,
         )
 
@@ -358,6 +433,9 @@ class TPLinkCloudBridge:
         self.kasa = TPLinkCloud(session, ssl_context, "kasa", term_id)
         self.tapo = TPLinkCloud(session, ssl_context, "tapo", term_id)
         self._lock = asyncio.Lock()
+        # Last device-list error per cloud, so a repeating failure is not
+        # written as a WARNING on every poll.
+        self._device_list_errors: dict[str, str] = {}
 
     def cloud_for(self, cloud_type: str) -> TPLinkCloud:
         return self.tapo if cloud_type == "tapo" else self.kasa
@@ -392,42 +470,84 @@ class TPLinkCloudBridge:
     async def async_get_devices(self) -> list[dict[str, Any]]:
         """Merged device list from both clouds.
 
-        Each device dict gains a "cloud_type" key. Devices present in both
-        clouds keep the Kasa entry (V1 passthrough is the older, most
-        battle-tested path).
+        Each device dict gains a "cloud_type" key. A device listed by both
+        clouds is kept once: Tapo-typed devices (``SMART.TAPO*``) keep the
+        Tapo entry, because that is the cloud whose passthrough reaches
+        them. Everything else keeps Kasa, the older and better-tested path.
         """
-        devices: list[dict[str, Any]] = []
+        devices: dict[str, dict[str, Any]] = {}
+        tapo_ok = False
+
         try:
             kasa_devices = await self._async_call(
                 self.kasa, lambda: self.kasa.async_get_device_list()
             )
-            for device in kasa_devices:
-                device["cloud_type"] = "kasa"
-                devices.append(device)
         except (TPLinkAuthError, TPLinkMFARequiredError):
             raise
         except TPLinkCloudError as err:
-            _LOGGER.warning("Kasa cloud device list failed: %s", err)
+            self._log_device_list_failure("Kasa", "kasa", err)
+        else:
+            self._clear_device_list_failure("kasa")
+            for device in kasa_devices:
+                device_id = device.get("deviceId")
+                if device_id:
+                    _prepare_device(device, "kasa")
+                    devices[device_id] = device
 
         try:
             tapo_devices = await self._async_call(
                 self.tapo, lambda: self.tapo.async_get_device_list()
             )
-            known_ids = {device.get("deviceId") for device in devices}
-            for device in tapo_devices:
-                if device.get("deviceId") not in known_ids:
-                    device["cloud_type"] = "tapo"
-                    devices.append(device)
-        except (TPLinkAuthError, TPLinkMFARequiredError):
+        except (TPLinkAuthError, TPLinkMFARequiredError) as err:
             # The Tapo cloud rejects accounts that have never used the Tapo
             # app; that must not break Kasa-only setups.
             if not devices:
                 raise
-            _LOGGER.debug("Tapo cloud login rejected; continuing with Kasa only")
+            _LOGGER.debug(
+                "Tapo cloud login rejected (%s); continuing with Kasa only", err
+            )
         except TPLinkCloudError as err:
-            _LOGGER.warning("Tapo cloud device list failed: %s", err)
+            self._log_device_list_failure("Tapo", "tapo", err)
+        else:
+            self._clear_device_list_failure("tapo")
+            tapo_ok = True
+            for device in tapo_devices:
+                device_id = device.get("deviceId")
+                if not device_id:
+                    continue
+                existing = devices.get(device_id)
+                if (
+                    existing is None
+                    or _is_tapo_device(device)
+                    or _is_tapo_device(existing)
+                ):
+                    _prepare_device(device, "tapo")
+                    devices[device_id] = device
 
-        return devices
+        if tapo_ok:
+            # A Tapo device can be listed by the Kasa cloud only (for
+            # example, shared into the account). It still answers on the
+            # Tapo cloud, so do not relay it through Kasa's passthrough.
+            for device in devices.values():
+                if device["cloud_type"] == "kasa" and _is_tapo_device(device):
+                    _prepare_device(device, "tapo")
+                    device["appServerUrl"] = self.tapo.host
+
+        return list(devices.values())
+
+    def _log_device_list_failure(
+        self, label: str, cloud_type: str, err: TPLinkCloudError
+    ) -> None:
+        """Warn once per distinct failure instead of once per poll."""
+        message = str(err)
+        if self._device_list_errors.get(cloud_type) == message:
+            _LOGGER.debug("%s cloud device list still failing: %s", label, message)
+            return
+        self._device_list_errors[cloud_type] = message
+        _LOGGER.warning("%s cloud device list failed: %s", label, message)
+
+    def _clear_device_list_failure(self, cloud_type: str) -> None:
+        self._device_list_errors.pop(cloud_type, None)
 
     async def async_device_request(
         self, device: dict[str, Any], request_data: dict[str, Any]
