@@ -352,3 +352,27 @@ async def test_relay_unauthorized_expires_the_token() -> None:
 
     with pytest.raises(TPLinkTokenExpiredError):
         await cloud.async_request_relay("device", "SMART.TAPODOORBELL", "track")
+
+
+async def test_thing_shadows_are_listed() -> None:
+    cloud = _cloud("tapo")
+    cloud._nbu_get = AsyncMock(
+        return_value={
+            "shadows": [
+                {
+                    "thingName": "doorbell",
+                    "state": {"reported": {"batteryRemainingPercent": 79}},
+                }
+            ],
+            "failThingList": [],
+        }
+    )
+
+    shadows = await cloud.async_get_thing_shadows(
+        "https://app.example", ["doorbell"]
+    )
+
+    assert shadows[0]["state"]["reported"]["batteryRemainingPercent"] == 79
+    cloud._nbu_get.assert_awaited_once_with(
+        "https://app.example", "/v1/things/shadows", {"thingNames": ["doorbell"]}
+    )

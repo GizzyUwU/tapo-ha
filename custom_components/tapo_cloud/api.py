@@ -64,6 +64,7 @@ PATH_MFA_LOGIN = "/api/v2/account/checkMFACodeAndLogin"
 PATH_TAPO_PASSTHROUGH = "/api/v2/common/passthrough"
 PATH_APP_SERVICE_URL = "/api/v2/common/getAppServiceUrl"
 PATH_APP_NOTIFICATIONS = "/api/v2/common/getAppNotificationByPage"
+PATH_THING_SHADOWS = "/v1/things/shadows"
 
 # The Tapo app reads device presence from its own app-server (the "NBU"
 # service), not from the legacy account cloud: a shared camera/doorbell can
@@ -515,6 +516,20 @@ class TPLinkCloud:
                 f"Connection error calling the Tapo app-server: {err}"
             ) from err
 
+    async def async_get_thing_shadows(
+        self, app_server_url: str, thing_names: list[str]
+    ) -> list[dict[str, Any]]:
+        """Reported device state (battery, lens mask, ...) from the cloud."""
+        payload = await self._nbu_get(
+            app_server_url, PATH_THING_SHADOWS, {"thingNames": thing_names}
+        )
+        shadows = payload.get("shadows")
+        return (
+            [entry for entry in shadows if isinstance(entry, dict)]
+            if isinstance(shadows, list)
+            else []
+        )
+
     async def async_get_things(self, app_server_url: str) -> list[dict[str, Any]]:
         """List the devices the Tapo app sees, with its own online status."""
         things: list[dict[str, Any]] = []
@@ -861,6 +876,14 @@ class TPLinkCloudBridge:
     def _clear_device_list_failure(self, cloud_type: str) -> None:
         self._device_list_errors.pop(cloud_type, None)
 
+    async def _async_app_server(self) -> str:
+        """Resolve (and cache) the Tapo app-server host for this account."""
+        if not self._nbu_host:
+            self._nbu_host = await self._async_call(
+                self.tapo, self.tapo.async_get_app_server_url
+            )
+        return self._nbu_host
+
     async def async_tapo_things(self) -> dict[str, dict[str, Any]]:
         """Devices as the Tapo app sees them, keyed by device id.
 
@@ -868,13 +891,10 @@ class TPLinkCloudBridge:
         status 0 while the app shows them online; the app-server is where
         that presence comes from.
         """
-        if not self._nbu_host:
-            self._nbu_host = await self._async_call(
-                self.tapo, self.tapo.async_get_app_server_url
-            )
+        app_server = await self._async_app_server()
         try:
             things = await self._async_call(
-                self.tapo, lambda: self.tapo.async_get_things(self._nbu_host)
+                self.tapo, lambda: self.tapo.async_get_things(app_server)
             )
         except TPLinkCloudError:
             # The host is per account and may move; resolve it again on
@@ -885,6 +905,25 @@ class TPLinkCloudBridge:
             thing["thingName"]: thing
             for thing in things
             if isinstance(thing.get("thingName"), str)
+        }
+
+    async def async_get_thing_shadows(
+        self, thing_names: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Reported state of each device (battery, lens mask, ...)."""
+        app_server = await self._async_app_server()
+        try:
+            shadows = await self._async_call(
+                self.tapo,
+                lambda: self.tapo.async_get_thing_shadows(app_server, thing_names),
+            )
+        except TPLinkCloudError:
+            self._nbu_host = None
+            raise
+        return {
+            shadow["thingName"]: shadow
+            for shadow in shadows
+            if isinstance(shadow.get("thingName"), str)
         }
 
     async def async_get_notifications(self, index: int = 0) -> dict[str, Any]:

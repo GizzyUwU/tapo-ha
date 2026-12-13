@@ -49,6 +49,9 @@
       }
     },
     "sensor": {
+      "battery": {
+        "name": "Battery"
+      },
       "current_power": {
         "name": "Current power"
       },

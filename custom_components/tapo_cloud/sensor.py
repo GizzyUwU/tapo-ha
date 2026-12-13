@@ -1,4 +1,4 @@
-"""Sensor platform: energy monitoring readings via the cloud."""
+"""Sensor platform: energy monitoring and camera battery via the cloud."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,6 +11,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
+    PERCENTAGE,
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
     UnitOfEnergy,
@@ -80,11 +81,20 @@ async def async_setup_entry(
 ) -> None:
     coordinator: TapoCloudCoordinator = hass.data[DOMAIN][entry.entry_id]
     known: set[str] = set()
+    known_battery: set[str] = set()
 
     @callback
     def _sync_entities() -> None:
         new_entities: list[SensorEntity] = []
         for device_id, device in (coordinator.data or {}).items():
+            if (
+                device.is_camera
+                and device_id not in known_battery
+                and "batteryRemainingPercent"
+                in ((device.shadow or {}).get("reported") or {})
+            ):
+                known_battery.add(device_id)
+                new_entities.append(TapoCloudBatterySensor(coordinator, device_id))
             if device_id in known or not device.emeter_supported or not device.emeter:
                 continue
             known.add(device_id)
@@ -121,3 +131,40 @@ class TapoCloudSensor(TapoCloudEntity, SensorEntity):
         if device is None or not device.emeter:
             return None
         return device.emeter.get(self.entity_description.emeter_key)
+
+
+class TapoCloudBatterySensor(TapoCloudEntity, SensorEntity):
+    """Battery level reported in the cloud device shadow."""
+
+    _attr_translation_key = "battery"
+    _attr_device_class = SensorDeviceClass.BATTERY
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = PERCENTAGE
+
+    def __init__(self, coordinator: TapoCloudCoordinator, device_id: str) -> None:
+        super().__init__(coordinator, device_id)
+        self._attr_unique_id = f"{device_id}_battery"
+
+    @property
+    def _reported(self) -> dict:
+        device = self.device
+        if device is None:
+            return {}
+        return (device.shadow or {}).get("reported") or {}
+
+    @property
+    def native_value(self) -> int | None:
+        value = self._reported.get("batteryRemainingPercent")
+        return value if isinstance(value, int) else None
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        reported = self._reported
+        return {
+            "charging": reported.get("batteryCharging"),
+            "low_battery": reported.get("at_low_battery"),
+            "overheated": reported.get("batteryOverheated"),
+            "power_save_mode": reported.get("powerSaveMode"),
+            "sd_card": reported.get("sdStatus"),
+            "lens_mask": reported.get("lensMask"),
+        }

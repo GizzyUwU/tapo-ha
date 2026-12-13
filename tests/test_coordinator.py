@@ -10,6 +10,7 @@ import pytest
 
 from custom_components.tapo_cloud.api import TPLinkCloudError
 from custom_components.tapo_cloud.coordinator import (
+    CloudDevice,
     CloudNotification,
     TapoCloudCoordinator,
 )
@@ -23,6 +24,7 @@ def _coordinator(bridge: MagicMock) -> MagicMock:
     coordinator._offline_probed_at = {}
     coordinator._async_fetch_emeter = AsyncMock()
     coordinator._async_fetch_notifications = AsyncMock()
+    coordinator._async_fetch_shadows = AsyncMock()
     return coordinator
 
 
@@ -322,3 +324,27 @@ async def test_notification_failure_is_logged_once_and_keeps_the_last_events(
     assert len(warnings) == 1
     assert "notification lookup failed" in warnings[0].getMessage()
     assert coordinator.notifications == []
+
+
+async def test_device_shadow_is_stored_per_device() -> None:
+    bridge = MagicMock()
+    bridge.async_get_thing_shadows = AsyncMock(
+        return_value={
+            "doorbell": {
+                "thingName": "doorbell",
+                "state": {"reported": {"batteryRemainingPercent": 79}},
+            }
+        }
+    )
+    coordinator = object.__new__(TapoCloudCoordinator)
+    coordinator.bridge = bridge
+    coordinator._shadow_error = None
+    devices = {
+        "doorbell": CloudDevice(
+            info={"deviceId": "doorbell", "deviceType": "SMART.TAPODOORBELL"}
+        )
+    }
+
+    await TapoCloudCoordinator._async_fetch_shadows(coordinator, devices)
+
+    assert devices["doorbell"].shadow["reported"]["batteryRemainingPercent"] == 79

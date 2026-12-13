@@ -118,6 +118,9 @@ class CloudDevice:
     emeter: dict[str, Any] | None = None
     emeter_supported: bool | None = None
     local: LocalInfo | None = None
+    # Reported state from the cloud device shadow (cameras): battery,
+    # lens mask, power-save mode and the like.
+    shadow: dict[str, Any] | None = None
     # Set by the last passthrough probe. Only used when the device list
     # carries no status (a Tapo device listed by the Kasa cloud).
     reachable: bool | None = None
@@ -234,6 +237,7 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         self._notification_total = 0
         self._notifications_seeded = False
         self._notification_error: str | None = None
+        self._shadow_error: str | None = None
         # Live-view resolution per camera, chosen by the select entity.
         self.stream_quality: dict[str, str] = {}
         self._quality_listeners: dict[
@@ -273,6 +277,7 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                 device.emeter_supported = previous.emeter_supported
                 device.reachable = previous.reachable
                 device.local = previous.local
+                device.shadow = previous.shadow
             devices[device_id] = device
 
         semaphore = asyncio.Semaphore(_MAX_CONCURRENCY)
@@ -343,6 +348,7 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         else:
             # No camera or doorbell on the account: skip the extra cloud call.
             self.notifications = []
+        await self._async_fetch_shadows(devices)
         self._persist_refresh_tokens()
         return devices
 
@@ -479,6 +485,36 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                     len(self._seen_notification_keys),
                 )
         self.notifications = fresh
+
+    async def _async_fetch_shadows(self, devices: dict[str, CloudDevice]) -> None:
+        """Read the cloud shadow (battery and other reported state) of cameras."""
+        thing_names = [
+            device.device_id for device in devices.values() if device.is_camera
+        ]
+        if not thing_names:
+            return
+        try:
+            shadows = await self.bridge.async_get_thing_shadows(thing_names)
+        except TPLinkCloudError as err:
+            self._log_shadow_failure(err)
+            return
+        self._clear_shadow_failure()
+        for device_id, device in devices.items():
+            shadow = shadows.get(device_id)
+            if shadow is not None:
+                device.shadow = shadow.get("state") or {}
+
+    def _log_shadow_failure(self, err: TPLinkCloudError) -> None:
+        """Warn once per distinct device-shadow failure."""
+        message = str(err)
+        if self._shadow_error == message:
+            _LOGGER.debug("Tapo device shadow still failing: %s", message)
+            return
+        self._shadow_error = message
+        _LOGGER.warning("Tapo device shadow lookup failed: %s", message)
+
+    def _clear_shadow_failure(self) -> None:
+        self._shadow_error = None
 
     def _remember_notification(self, key: str) -> None:
         """Track a notification key, forgetting the oldest beyond the bound."""
