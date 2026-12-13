@@ -8,6 +8,7 @@ import logging
 import os
 import ssl
 from collections.abc import AsyncIterator
+from time import monotonic
 from urllib.parse import urlparse
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
@@ -26,6 +27,8 @@ DEVICE_BOUNDARY = "--device-stream-boundary--"
 # Seconds without a media part before the relay is considered finished.
 IDLE_TIMEOUT = 15.0
 PIPE_DRAIN_TIMEOUT = 30.0
+# Backoff after a relay session ends on its own (battery doorbell, relay).
+RECONNECT_DELAYS = (5, 15, 30)
 MAX_PART_SIZE = 64 << 20
 READ_LIMIT = 1 << 20
 
@@ -200,6 +203,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
         self._pipe_transport: asyncio.WriteTransport | None = None
         self._pipe_protocol: asyncio.streams.FlowControlMixin | None = None
         self._relay_task: asyncio.Task | None = None
+        self._media_parts = 0
 
     @property
     def use_stream_for_stills(self) -> bool:
@@ -254,25 +258,52 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             self._pipe_protocol = protocol
         if self._relay_task is not None and not self._relay_task.done():
             return
+        self._media_parts = 0
         writer = asyncio.StreamWriter(
             self._pipe_transport, self._pipe_protocol, None, loop
+        )
+        _LOGGER.debug(
+            "Starting live view relay for %s (pipe fd %s)", self.entity_id, self._read_fd
         )
         self._relay_task = loop.create_task(self._async_relay(writer))
 
     async def _async_relay(self, writer: asyncio.StreamWriter) -> None:
-        """Write relay media into the pipe until the session ends."""
-        try:
-            async for payload in self._async_media_parts():
-                writer.write(payload)
-                # A consumer that stopped reading must not wedge the relay
-                # forever; a live stream drains continuously.
-                await asyncio.wait_for(writer.drain(), PIPE_DRAIN_TIMEOUT)
-        except asyncio.CancelledError:
-            raise
-        except Exception as err:  # noqa: BLE001 - a stream failure is not fatal
-            _LOGGER.info("Live view for %s ended: %s", self.entity_id, err)
-        else:
-            _LOGGER.debug("Live view for %s ended", self.entity_id)
+        """Write relay media into the pipe, reconnecting a few times.
+
+        The doorbell is battery powered and the relay session can end on
+        its own. A short backoff keeps a transient end from leaving the
+        stream stuck on its last frame, without reconnecting forever.
+        """
+        retries = 0
+        while True:
+            started = monotonic()
+            try:
+                async for payload in self._async_media_parts():
+                    writer.write(payload)
+                    # A consumer that stopped reading must not wedge the
+                    # relay forever; a live stream drains continuously.
+                    await asyncio.wait_for(writer.drain(), PIPE_DRAIN_TIMEOUT)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001 - a stream failure is not fatal
+                _LOGGER.info(
+                    "Live view for %s ended: %s: %s",
+                    self.entity_id,
+                    type(err).__name__,
+                    err,
+                )
+            else:
+                _LOGGER.debug("Live view for %s ended", self.entity_id)
+            if monotonic() - started >= 60:
+                retries = 0
+            if retries >= len(RECONNECT_DELAYS):
+                return
+            delay = RECONNECT_DELAYS[retries]
+            retries += 1
+            _LOGGER.debug(
+                "Restarting live view for %s in %ss", self.entity_id, delay
+            )
+            await asyncio.sleep(delay)
 
     async def _async_media_parts(self) -> AsyncIterator[bytes]:
         """Yield MPEG-TS parts from one relay live-view session."""
@@ -296,7 +327,12 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             server_hostname=host,
             limit=READ_LIMIT,
         )
-        _LOGGER.debug("Live view connected for %s", self.entity_id)
+        _LOGGER.debug(
+            "Live view connected for %s (%s track %s)",
+            self.entity_id,
+            host,
+            track_id,
+        )
         try:
             writer.write(
                 _relay_head(relay, track_id, request_path, host, term_id).encode()
@@ -315,6 +351,13 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
                     _read_part(reader), IDLE_TIMEOUT
                 )
                 if "video/mp2t" in content_type:
+                    if self._media_parts == 0:
+                        _LOGGER.debug(
+                            "Live view first media part for %s: %s bytes",
+                            self.entity_id,
+                            len(payload),
+                        )
+                    self._media_parts += 1
                     yield payload
                 elif "application/json" in content_type:
                     code = _control_error(payload)
