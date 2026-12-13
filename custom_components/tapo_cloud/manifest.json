@@ -1,7 +1,7 @@
 {
   "domain": "tapo_cloud",
   "name": "Tapo & Kasa Cloud Bridge",
-  "codeowners": ["@GizzyUwU"],
+  "codeowners": ["@HallyAus", "@GizzyUwU"],
   "config_flow": true,
   "dependencies": [],
   "documentation": "https://github.com/GizzyUwU/tapo-ha",
