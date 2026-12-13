@@ -31,6 +31,7 @@ import hmac
 import json
 import logging
 import ssl
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,7 @@ PATH_REFRESH = "/api/v2/account/refreshToken"
 PATH_MFA_LOGIN = "/api/v2/account/checkMFACodeAndLogin"
 PATH_TAPO_PASSTHROUGH = "/api/v2/common/passthrough"
 PATH_APP_SERVICE_URL = "/api/v2/common/getAppServiceUrl"
+PATH_APP_NOTIFICATIONS = "/api/v2/common/getAppNotificationByPage"
 
 # The Tapo app reads device presence from its own app-server (the "NBU"
 # service), not from the legacy account cloud: a shared camera/doorbell can
@@ -72,6 +74,38 @@ NBU_SERVICE_ID = "nbu.iot-app-server.app-v2"
 NBU_APP_VER = "3.20.753"
 NBU_PAGE_SIZE = 20
 NBU_MAX_PAGES = 50
+
+# The Tapo app surfaces camera and doorbell detections (motion, person,
+# ring) as app notifications; the device event log itself is empty for
+# shared cameras and doorbells. This history is the cloud-side event
+# source. Message types are the app's own names, decoded from the Tapo
+# Android app; unknown ones are simply never returned.
+NOTIFICATION_PAGE_SIZE = 50
+NOTIFICATION_MSG_TYPES = [
+    "Motion",
+    "PersonDetected",
+    "PersonEnhanced",
+    "Audio",
+    "BabyCry",
+    "PetDetected",
+    "VehicleDetected",
+    "deliverPackageDetected",
+    "pickUpPackageDetected",
+    "antiTheft",
+    "ringEvent",
+    "missRingEvent",
+    "tapoCameraAreaIntrusionDetection",
+    "tapoCameraLinecrossingDetection",
+    "tapoCameraCameraTampering",
+    "tapoGlassBreakingDetected",
+    "CameraLowBattery",
+    "BatteryEmpty",
+    "tapoDeviceLowBattery",
+    "smartTapoDeviceActivity",
+    "tapoHubTriggered",
+    "tapoSmartButtonTriggered",
+    "other",
+]
 
 ERR_MFA_REQUIRED = -20677
 ERR_TOKEN_EXPIRED = -20651
@@ -492,6 +526,41 @@ class TPLinkCloud:
                 break
         return things
 
+    async def async_get_notifications(
+        self, index: int = 0, index_time: int | None = None
+    ) -> dict[str, Any]:
+        """Fetch one page of the Tapo app's notification history.
+
+        Results are ordered oldest first; ``index`` is the offset into that
+        list and ``index_time`` a time cursor the app sends (the server
+        currently ignores it for plain paging). The answer carries
+        ``notifications``, ``total``, ``currentIndex`` and ``hasNextPage``.
+        """
+        body = {
+            "appType": TAPO_APP_TYPE,
+            "contentVersion": 2,
+            "deviceToken": "",
+            "direction": "asc",
+            "index": index,
+            "indexTime": index_time if index_time is not None else int(time.time()),
+            "limit": NOTIFICATION_PAGE_SIZE,
+            "locale": "en_US",
+            "mobileType": "ANDROID",
+            "msgTypes": NOTIFICATION_MSG_TYPES,
+            "terminalUUID": "'",
+        }
+        envelope = await self._post(self.host, PATH_APP_NOTIFICATIONS, body)
+        error_code, error_message = _envelope_error(envelope)
+        if error_code == ERR_TOKEN_EXPIRED:
+            raise TPLinkTokenExpiredError("Auth token expired", error_code=error_code)
+        if error_code != 0:
+            raise TPLinkCloudError(
+                error_message or f"getAppNotificationByPage failed ({error_code})",
+                error_code=error_code,
+            )
+        result = envelope.get("result")
+        return result if isinstance(result, dict) else {}
+
     async def async_passthrough(
         self, app_server_url: str, device_id: str, request_data: dict[str, Any]
     ) -> dict[str, Any] | None:
@@ -720,6 +789,12 @@ class TPLinkCloudBridge:
             for thing in things
             if isinstance(thing.get("thingName"), str)
         }
+
+    async def async_get_notifications(self, index: int = 0) -> dict[str, Any]:
+        """One page of Tapo app notifications, with token refresh."""
+        return await self._async_call(
+            self.tapo, lambda: self.tapo.async_get_notifications(index)
+        )
 
     def _log_things_failure(self, err: TPLinkCloudError) -> None:
         """Warn once per distinct app-server failure."""

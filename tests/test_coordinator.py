@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
 from time import monotonic
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from custom_components.tapo_cloud.api import TPLinkCloudError
-from custom_components.tapo_cloud.coordinator import TapoCloudCoordinator
+from custom_components.tapo_cloud.coordinator import (
+    CloudNotification,
+    TapoCloudCoordinator,
+)
 
 
 def _coordinator(bridge: MagicMock) -> MagicMock:
@@ -18,7 +22,47 @@ def _coordinator(bridge: MagicMock) -> MagicMock:
     coordinator.data = None
     coordinator._offline_probed_at = {}
     coordinator._async_fetch_emeter = AsyncMock()
+    coordinator._async_fetch_notifications = AsyncMock()
     return coordinator
+
+
+def _notification_coordinator(bridge: MagicMock) -> TapoCloudCoordinator:
+    """A coordinator with only the notification state and methods."""
+    coordinator = object.__new__(TapoCloudCoordinator)
+    coordinator.bridge = bridge
+    coordinator.notifications = []
+    coordinator._seen_notifications = deque(maxlen=10)
+    coordinator._seen_notification_keys = set()
+    coordinator._notification_total = 0
+    coordinator._notifications_seeded = False
+    coordinator._notification_error = None
+    return coordinator
+
+
+def _notification(
+    msg_id: str = "event-1",
+    msg_type: str = "Motion",
+    device_id: str = "doorbell",
+    sent_ms: int = 1_797_000_000_000,
+) -> dict:
+    return {
+        "msgId": msg_id,
+        "msgType": msg_type,
+        "time": str(sent_ms),
+        "title": f"{msg_type} detected",
+        "content": "Something happened.",
+        "attachments": {
+            "deviceId": device_id,
+            "msgType": msg_type,
+            "hasCloudVideo": "true",
+        },
+    }
+
+
+def _notification_bridge(page: dict) -> MagicMock:
+    bridge = MagicMock()
+    bridge.async_get_notifications = AsyncMock(return_value=page)
+    return bridge
 
 
 def _bridge(devices: list[dict]) -> MagicMock:
@@ -197,3 +241,80 @@ async def test_device_without_list_status_goes_offline_when_probe_fails() -> Non
     devices = await TapoCloudCoordinator._async_update_data(_coordinator(bridge))
 
     assert not devices["doorbell"].online
+
+
+def test_notification_identity_keeps_motion_and_person_apart() -> None:
+    """The app reuses one msgId for the motion and person message of an event."""
+    motion = CloudNotification.from_raw(_notification(msg_type="Motion"))
+    person = CloudNotification.from_raw(_notification(msg_type="PersonDetected"))
+
+    assert motion is not None and person is not None
+    assert motion.key != person.key
+    assert motion.device_id == "doorbell"
+    assert person.timestamp is not None
+
+
+def test_notification_without_a_device_is_ignored() -> None:
+    raw = _notification()
+    raw["attachments"].pop("deviceId")
+
+    assert CloudNotification.from_raw(raw) is None
+
+
+async def test_first_notification_poll_only_seeds_history() -> None:
+    """Restarting must not replay old detections through automations."""
+    page = {
+        "notifications": [_notification("old-1"), _notification("old-2", "PersonDetected")],
+        "total": 2,
+        "hasNextPage": False,
+        "currentIndex": 1,
+    }
+    coordinator = _notification_coordinator(_notification_bridge(page))
+
+    await TapoCloudCoordinator._async_fetch_notifications(coordinator)
+
+    assert coordinator.notifications == []
+    assert coordinator._seen_notification_keys == {
+        "old-1:Motion:1797000000000",
+        "old-2:PersonDetected:1797000000000",
+    }
+
+
+async def test_new_notifications_are_reported_once() -> None:
+    bridge = _notification_bridge(
+        {
+            "notifications": [_notification("old-1"), _notification("new-1", "PersonDetected")],
+            "total": 2,
+            "hasNextPage": False,
+            "currentIndex": 1,
+        }
+    )
+    coordinator = _notification_coordinator(bridge)
+    coordinator._notifications_seeded = True
+    coordinator._seen_notifications.append("old-1:Motion:1797000000000")
+    coordinator._seen_notification_keys.add("old-1:Motion:1797000000000")
+
+    await TapoCloudCoordinator._async_fetch_notifications(coordinator)
+    assert [event.msg_id for event in coordinator.notifications] == ["new-1"]
+
+    await TapoCloudCoordinator._async_fetch_notifications(coordinator)
+    assert coordinator.notifications == []
+
+
+async def test_notification_failure_is_logged_once_and_keeps_the_last_events(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bridge = MagicMock()
+    bridge.async_get_notifications = AsyncMock(
+        side_effect=TPLinkCloudError("HTTP 500 from the Tapo cloud")
+    )
+    coordinator = _notification_coordinator(bridge)
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.tapo_cloud.coordinator"):
+        await TapoCloudCoordinator._async_fetch_notifications(coordinator)
+        await TapoCloudCoordinator._async_fetch_notifications(coordinator)
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "notification lookup failed" in warnings[0].getMessage()
+    assert coordinator.notifications == []

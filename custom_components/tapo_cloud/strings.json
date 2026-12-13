@@ -61,6 +61,14 @@
       "total_energy": {
         "name": "Total energy"
       }
+    },
+    "event": {
+      "doorbell": {
+        "name": "Doorbell"
+      },
+      "detection": {
+        "name": "Detection"
+      }
     }
   }
 }

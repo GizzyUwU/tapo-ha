@@ -12,6 +12,7 @@ from custom_components.tapo_cloud.api import (
     TPLinkCloudBridge,
     TPLinkCloudError,
     TPLinkMFARequiredError,
+    TPLinkTokenExpiredError,
     _decode_alias,
     _envelope_error,
 )
@@ -244,3 +245,45 @@ def test_repeated_device_list_failure_warns_once(
         "Tapo", "tapo", TPLinkCloudError("Device is offline", error_code=-1001)
     )
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 2
+
+
+async def test_notifications_are_read_from_the_tapo_cloud() -> None:
+    cloud = _cloud("tapo")
+    cloud._post = AsyncMock(
+        return_value={
+            "error_code": 0,
+            "result": {"notifications": [{"msgId": "a"}], "total": 1},
+        }
+    )
+
+    result = await cloud.async_get_notifications(index=7)
+
+    assert result["total"] == 1
+    host, path, body = cloud._post.await_args.args
+    assert host == cloud.host
+    assert path == "/api/v2/common/getAppNotificationByPage"
+    assert body["index"] == 7
+    assert body["direction"] == "asc"
+    assert body["appType"] == "TP-Link_Tapo_Android"
+    assert "ringEvent" in body["msgTypes"]
+    assert "PersonDetected" in body["msgTypes"]
+
+
+async def test_expired_notification_token_is_reported() -> None:
+    cloud = _cloud("tapo")
+    cloud._post = AsyncMock(
+        return_value={"error_code": -20651, "msg": "token expired"}
+    )
+
+    with pytest.raises(TPLinkTokenExpiredError):
+        await cloud.async_get_notifications()
+
+
+async def test_notification_error_is_reported() -> None:
+    cloud = _cloud("tapo")
+    cloud._post = AsyncMock(
+        return_value={"error_code": -20105, "msg": "Parameter has different type"}
+    )
+
+    with pytest.raises(TPLinkCloudError, match="Parameter has different type"):
+        await cloud.async_get_notifications()

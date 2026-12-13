@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
 
@@ -14,6 +15,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
+    NOTIFICATION_PAGE_SIZE,
     TPLinkAuthError,
     TPLinkCloudBridge,
     TPLinkCloudError,
@@ -45,8 +47,64 @@ _MAX_CONCURRENCY = 6
 # cloud for devices that genuinely are off.
 OFFLINE_PROBE_INTERVAL = 300.0
 
+# App notifications are the cloud-side event source for camera and
+# doorbell detections. Keep enough history to recognise repeats, and read
+# at most a few pages per poll so a long backlog cannot stall the refresh.
+NOTIFICATION_HISTORY = 2000
+NOTIFICATION_MAX_PAGES = 5
+
 SYSINFO_REQUEST = {"system": {"get_sysinfo": None}}
 EMETER_REQUEST = {"emeter": {"get_realtime": {}}}
+
+
+@dataclass(frozen=True)
+class CloudNotification:
+    """One camera or doorbell event from the Tapo app's notification history."""
+
+    key: str
+    msg_id: str
+    device_id: str
+    msg_type: str
+    timestamp: datetime | None
+    title: str
+    content: str
+    image_url: str | None
+    has_cloud_video: bool
+    raw: dict[str, Any]
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> CloudNotification | None:
+        """Parse one notification, or None when it names no device/type.
+
+        The app sends one notification per message type for the same event
+        (motion and person share a ``msgId``), so the identity is the
+        message id *and* type and time, not the id alone.
+        """
+        attachments = raw.get("attachments") or {}
+        device_id = attachments.get("deviceId")
+        msg_type = raw.get("msgType") or attachments.get("msgType")
+        if not isinstance(device_id, str) or not isinstance(msg_type, str):
+            return None
+        msg_id = str(raw.get("msgId") or attachments.get("msgId") or "")
+        sent_ms = raw.get("time")
+        timestamp = None
+        try:
+            timestamp = datetime.fromtimestamp(int(sent_ms) / 1000, tz=UTC)
+        except (TypeError, ValueError):
+            sent_ms = None
+        image_url = attachments.get("imgUrl")
+        return cls(
+            key=f"{msg_id}:{msg_type}:{sent_ms}",
+            msg_id=msg_id,
+            device_id=device_id,
+            msg_type=msg_type,
+            timestamp=timestamp,
+            title=str(raw.get("title") or ""),
+            content=str(raw.get("content") or ""),
+            image_url=image_url if isinstance(image_url, str) else None,
+            has_cloud_video=str(attachments.get("hasCloudVideo")).lower() == "true",
+            raw=raw,
+        )
 
 
 @dataclass
@@ -91,6 +149,29 @@ class CloudDevice:
         return bool(self.reachable)
 
     @property
+    def is_doorbell(self) -> bool:
+        """Whether this device is a video doorbell."""
+        return (
+            "DOORBELL" in self.device_type.upper()
+            or "doorbell" in str(self.info.get("category") or "").lower()
+        )
+
+    @property
+    def is_camera(self) -> bool:
+        """Whether this is a camera or doorbell.
+
+        They answer the Tapo app over its own app-server, so the legacy
+        account-cloud passthrough always reports them offline.
+        """
+        device_type = self.device_type.upper()
+        category = str(self.info.get("category") or "").lower()
+        return (
+            self.is_doorbell
+            or "CAMERA" in device_type
+            or "camera" in category
+        )
+
+    @property
     def children(self) -> list[dict[str, Any]]:
         if self.sysinfo:
             return self.sysinfo.get("children") or []
@@ -105,14 +186,7 @@ def _presence_only(device: CloudDevice) -> bool:
     offline" even while the app shows them online. Their online state
     comes from the status in ``info``, so there is no state to poll.
     """
-    device_type = device.device_type.upper()
-    category = str(device.info.get("category") or "").lower()
-    return (
-        "CAMERA" in device_type
-        or "DOORBELL" in device_type
-        or "camera" in category
-        or "doorbell" in category
-    )
+    return device.is_camera
 
 
 def _normalize_emeter(raw: dict[str, Any]) -> dict[str, Any]:
@@ -158,6 +232,14 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         # When a device listed as offline was last probed, so genuinely
         # offline devices are not hammered every poll.
         self._offline_probed_at: dict[str, float] = {}
+        # Camera/doorbell events new since the previous refresh. Event
+        # entities consume this list once per coordinator update.
+        self.notifications: list[CloudNotification] = []
+        self._seen_notifications: deque[str] = deque(maxlen=NOTIFICATION_HISTORY)
+        self._seen_notification_keys: set[str] = set()
+        self._notification_total = 0
+        self._notifications_seeded = False
+        self._notification_error: str | None = None
 
     async def _async_update_data(self) -> dict[str, CloudDevice]:
         probe_enabled = self.entry.options.get(CONF_LOCAL_PROBE, DEFAULT_LOCAL_PROBE)
@@ -257,6 +339,11 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                     device.local = local_results[mac]
 
         self._fire_presence_events(devices)
+        if any(device.is_camera for device in devices.values()):
+            await self._async_fetch_notifications()
+        else:
+            # No camera or doorbell on the account: skip the extra cloud call.
+            self.notifications = []
         self._persist_refresh_tokens()
         return devices
 
@@ -318,6 +405,79 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                 device.model,
                 "online" if device.online else "offline",
             )
+
+    async def _async_fetch_notifications(self) -> None:
+        """Collect camera/doorbell events from the app notification history.
+
+        The first poll only records what is already there: replaying old
+        detections after every restart would fire automations for events
+        long past. Later polls start a page before the previously known
+        end, so an event cannot fall between two polls.
+        """
+        fresh: list[CloudNotification] = []
+        total = self._notification_total
+        try:
+            index = max(0, total - NOTIFICATION_PAGE_SIZE)
+            for _ in range(NOTIFICATION_MAX_PAGES):
+                page = await self.bridge.async_get_notifications(index)
+                notifications = page.get("notifications") or []
+                page_total = page.get("total")
+                if isinstance(page_total, int):
+                    total = page_total
+                for raw in notifications:
+                    if not isinstance(raw, dict):
+                        continue
+                    notification = CloudNotification.from_raw(raw)
+                    if (
+                        notification is None
+                        or notification.key in self._seen_notification_keys
+                    ):
+                        continue
+                    self._remember_notification(notification.key)
+                    if self._notifications_seeded:
+                        fresh.append(notification)
+                if not page.get("hasNextPage") or not notifications:
+                    break
+                current = page.get("currentIndex")
+                index = (
+                    int(current) + 1
+                    if isinstance(current, (int, str)) and str(current).isdigit()
+                    else index + len(notifications)
+                )
+        except TPLinkCloudError as err:
+            self._log_notification_failure(err)
+        else:
+            self._notification_total = total
+            self._clear_notification_failure()
+            if not self._notifications_seeded:
+                self._notifications_seeded = True
+                _LOGGER.debug(
+                    "Seeded %s Tapo app notifications; new events will be reported",
+                    len(self._seen_notification_keys),
+                )
+        self.notifications = fresh
+
+    def _remember_notification(self, key: str) -> None:
+        """Track a notification key, forgetting the oldest beyond the bound."""
+        if (
+            self._seen_notifications.maxlen is not None
+            and len(self._seen_notifications) == self._seen_notifications.maxlen
+        ):
+            self._seen_notification_keys.discard(self._seen_notifications[0])
+        self._seen_notifications.append(key)
+        self._seen_notification_keys.add(key)
+
+    def _log_notification_failure(self, err: TPLinkCloudError) -> None:
+        """Warn once per distinct app-notification failure."""
+        message = str(err)
+        if self._notification_error == message:
+            _LOGGER.debug("Tapo app notification lookup still failing: %s", message)
+            return
+        self._notification_error = message
+        _LOGGER.warning("Tapo app notification lookup failed: %s", message)
+
+    def _clear_notification_failure(self) -> None:
+        self._notification_error = None
 
     def _persist_refresh_tokens(self) -> None:
         """Keep rotated refresh tokens and regional hosts in the config entry."""

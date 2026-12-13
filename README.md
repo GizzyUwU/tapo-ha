@@ -25,7 +25,10 @@ This has hit P100/P105/P110 plugs, P300 strips, wall switches, KH100 hubs, and m
 | Power strips (HS300, KP303, KP400, EP40, …) | One switch per outlet |
 | Bulbs (L510/L530, KL series, …) | Light (brightness, color, and color temperature where supported) |
 | Energy-monitoring devices (P110/P115, HS110, KP115/KP125, …) | Power, voltage, current, total energy sensors |
+| **Cameras & doorbells** (Tapo) | Doorbell and detection event entities, from the app's notification history |
 | **Every device on the account** (incl. hubs, cameras, vacuums) | Cloud connectivity binary sensor |
+
+Camera and doorbell detections are read from the Tapo app's notification history, which is the only cloud-side event source: the device event log is empty for shared cameras, and live view is not exposed by the cloud at all (the app streams over the local media port or TP-Link's P2P relay). A doorbell gets a `Doorbell` event entity (`ring`/`missed`) and every camera a `Detection` entity (`person`, `motion`, `pet`, `vehicle`, `package`, …). Each event carries the app's message, timestamp, snapshot URL and cloud-video flag as attributes. The first poll after startup only seeds the history, so old detections are never replayed into automations.
 
 The integration also fires `tapo_cloud_device_offline` / `tapo_cloud_device_online` events on the Home Assistant event bus when a device drops off or rejoins the TP-Link cloud, so you can build automations that alert you the moment a firmware update knocks something out.
 
@@ -90,6 +93,7 @@ Protocol details were derived from the excellent GPL-3.0 [piekstra/tplink-cloud-
 - Bulb color/color-temperature support depends on the device exposing the Kasa lighting service through the cloud; Tapo bulbs may be limited to on/off.
 - Hubs, sensors, cameras, and vacuums are presence-only (connectivity sensor, no control).
 - Cameras and doorbells get their online state from the Tapo app-server — the same source the Tapo app uses. The older account-cloud list and passthrough report many of them as offline even while the app shows them online, so they are not polled for state.
+- Camera/doorbell events come from the app notification history, so they are delayed by the polling interval and by the app's own push delay, and the history is kept by TP-Link for about two days. Live view is not available through the cloud; for that the device needs its local media protocol (and a camera account), which the cloud API does not expose.
 - TP-Link could change the cloud API at any time; this is an unofficial client.
 
 ## Credits & license
