@@ -55,6 +55,10 @@ OFFLINE_PROBE_INTERVAL = 300.0
 NOTIFICATION_HISTORY = 2000
 NOTIFICATION_MAX_PAGES = 5
 
+# SD-card playback browsing is fetched from the camera on demand and kept
+# briefly, so opening the media browser does not hit the cloud every time.
+PLAYBACK_CACHE_TTL = 60.0
+
 SYSINFO_REQUEST = {"system": {"get_sysinfo": None}}
 EMETER_REQUEST = {"emeter": {"get_realtime": {}}}
 
@@ -107,6 +111,33 @@ class CloudNotification:
             has_cloud_video=str(attachments.get("hasCloudVideo")).lower() == "true",
             raw=raw,
         )
+
+
+@dataclass(frozen=True)
+class PlaybackClip:
+    """One recorded SD-card video span from the camera."""
+
+    start_time: int
+    end_time: int
+    channel: int = 0
+    video_type: str = ""
+
+    @property
+    def duration(self) -> int:
+        return max(0, self.end_time - self.start_time)
+
+    @property
+    def key(self) -> str:
+        return f"{self.start_time}-{self.end_time}-{self.channel}"
+
+
+@dataclass(frozen=True)
+class PlaybackSelection:
+    """The clip a playback request should play."""
+
+    start_time: int
+    end_time: int
+    user_id: int | None = None
 
 
 @dataclass
@@ -232,11 +263,22 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         # Newest notification carrying a snapshot per device, kept across
         # refreshes for the snapshot image entity.
         self.last_snapshot: dict[str, CloudNotification] = {}
+        # Recent notifications per device (newest first). Used by the media
+        # browser so past event snapshots can be reviewed in Home Assistant.
+        self.event_history: dict[str, deque[CloudNotification]] = {}
         self._seen_notifications: deque[str] = deque(maxlen=NOTIFICATION_HISTORY)
         self._seen_notification_keys: set[str] = set()
         self._notification_total = 0
         self._notifications_seeded = False
         self._notification_error: str | None = None
+        # SD-card playback browsing/selection state for the media source and
+        # the camera's playback relay.
+        self._playback_cache: dict[
+            str, tuple[float, tuple[int, int], list[PlaybackClip]]
+        ] = {}
+        self.playback_selection: dict[str, PlaybackSelection] = {}
+        self._playback_user_ids: dict[str, int] = {}
+        self._playback_listeners: dict[str, Callable[[], Awaitable[None]]] = {}
         self._shadow_error: str | None = None
         # Live-view resolution per camera, chosen by the select entity.
         self.stream_quality: dict[str, str] = {}
@@ -434,6 +476,93 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         if listener := self._quality_listeners.get(device_id):
             await listener()
 
+    def async_register_playback_listener(
+        self, device_id: str, listener: Callable[[], Awaitable[None]]
+    ) -> Callable[[], None]:
+        """Call ``listener`` when the selected playback clip changes."""
+        self._playback_listeners[device_id] = listener
+
+        def _unregister() -> None:
+            self._playback_listeners.pop(device_id, None)
+
+        return _unregister
+
+    async def async_select_playback(
+        self, device_id: str, selection: PlaybackSelection
+    ) -> None:
+        """Play one recorded clip through the camera's playback stream."""
+        self.playback_selection[device_id] = selection
+        if listener := self._playback_listeners.get(device_id):
+            await listener()
+
+    async def async_clear_playback(self, device_id: str) -> None:
+        """Return the camera to live view."""
+        if device_id not in self.playback_selection:
+            return
+        self.playback_selection.pop(device_id, None)
+        if listener := self._playback_listeners.get(device_id):
+            await listener()
+
+    def playback_selection_for(self, device_id: str) -> PlaybackSelection | None:
+        """The clip the camera should play, if any."""
+        return self.playback_selection.get(device_id)
+
+    async def async_playback_user_id(self, device_id: str) -> int | None:
+        """The playback client id for a camera (cached per device)."""
+        if device_id in self._playback_user_ids:
+            return self._playback_user_ids[device_id]
+        device = (self.data or {}).get(device_id)
+        if device is None:
+            return None
+        user_id = await self.bridge.async_get_playback_user_id(device.info)
+        if user_id:
+            self._playback_user_ids[device_id] = user_id
+        return user_id
+
+    async def async_playback_clips(
+        self, device_id: str, start_time: int, end_time: int
+    ) -> list[PlaybackClip]:
+        """Recorded clips overlapping a time window, with a short cache."""
+        window = (int(start_time), int(end_time))
+        cached = self._playback_cache.get(device_id)
+        if cached is not None:
+            expires, cached_window, clips = cached
+            if cached_window == window and monotonic() < expires:
+                return clips
+        device = (self.data or {}).get(device_id)
+        if device is None:
+            return []
+        raw_clips = await self.bridge.async_search_playback_clips(
+            device.info, window[0], window[1]
+        )
+        clips = [
+            PlaybackClip(
+                start_time=clip["start_time"],
+                end_time=clip["end_time"],
+                channel=clip.get("channel", 0),
+                video_type=clip.get("video_type", ""),
+            )
+            for clip in raw_clips
+            if clip.get("start_time") is not None and clip.get("end_time") is not None
+        ]
+        self._playback_cache[device_id] = (
+            monotonic() + PLAYBACK_CACHE_TTL,
+            window,
+            clips,
+        )
+        return clips
+
+    async def async_playback_dates(
+        self, device_id: str, start_date: str, end_date: str
+    ) -> list[str]:
+        """Camera-local dates containing recordings, newest first."""
+        device = (self.data or {}).get(device_id)
+        if device is None:
+            return []
+        return await self.bridge.async_search_dates_with_video(
+            device.info, start_date, end_date
+        )
+
     async def _async_fetch_notifications(self) -> None:
         """Collect camera/doorbell events from the app notification history.
 
@@ -460,6 +589,12 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                         continue
                     if notification.image_url:
                         self.last_snapshot[notification.device_id] = notification
+                        history = self.event_history.setdefault(
+                            notification.device_id,
+                            deque(maxlen=NOTIFICATION_HISTORY),
+                        )
+                        if not history or history[0].key != notification.key:
+                            history.appendleft(notification)
                     if notification.key in self._seen_notification_keys:
                         continue
                     self._remember_notification(notification.key)

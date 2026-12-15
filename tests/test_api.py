@@ -16,6 +16,9 @@ from custom_components.tapo_cloud.api import (
     TPLinkTokenExpiredError,
     _decode_alias,
     _envelope_error,
+    _parse_detection_times,
+    _parse_playback_clips,
+    _parse_video_dates,
 )
 
 
@@ -367,7 +370,6 @@ async def test_thing_shadows_are_listed() -> None:
             "failThingList": [],
         }
     )
-
     shadows = await cloud.async_get_thing_shadows(
         "https://app.example", ["doorbell"]
     )
@@ -376,3 +378,170 @@ async def test_thing_shadows_are_listed() -> None:
     cloud._nbu_get.assert_awaited_once_with(
         "https://app.example", "/v1/things/shadows", {"thingNames": ["doorbell"]}
     )
+
+
+def test_parse_playback_clips_reads_search_video_results() -> None:
+    response = {
+        "result": {
+            "responses": [
+                {
+                    "method": "searchVideoWithUTC",
+                    "error_code": 0,
+                    "result": {
+                        "playback": {
+                            "search_video_results": [
+                                {
+                                    "search_video_results_1": {
+                                        "startTime": 1797293633,
+                                        "endTime": 1797293653,
+                                        "channel": 0,
+                                        "video_type": "2",
+                                    }
+                                },
+                                {
+                                    "search_video_results_2": {
+                                        "startTime": 1797317463,
+                                        "endTime": 1797317481,
+                                        "channel": 0,
+                                        "video_type": "2",
+                                    }
+                                },
+                            ]
+                        }
+                    },
+                }
+            ]
+        }
+    }
+
+    clips = _parse_playback_clips(response)
+
+    assert clips == [
+        {
+            "start_time": 1797293633,
+            "end_time": 1797293653,
+            "channel": 0,
+            "video_type": "2",
+        },
+        {
+            "start_time": 1797317463,
+            "end_time": 1797317481,
+            "channel": 0,
+            "video_type": "2",
+        },
+    ]
+
+
+def test_parse_video_dates_reads_search_results() -> None:
+    response = {
+        "result": {
+            "responses": [
+                {
+                    "method": "searchDateWithVideo",
+                    "result": {
+                        "playback": {
+                            "search_results": [
+                                {"search_results_1": {"date": "20261214"}},
+                                {"search_results_2": {"date": "20261215"}},
+                            ]
+                        }
+                    },
+                }
+            ]
+        }
+    }
+
+    assert _parse_video_dates(response) == ["20261215", "20261214"]
+
+
+def test_parse_detection_times_reads_search_detection_list() -> None:
+    response = {
+        "result": {
+            "responses": [
+                {
+                    "method": "searchDetectionList",
+                    "result": {
+                        "playback": {
+                            "search_detection_list": [
+                                {
+                                    "start_time": 1797344737,
+                                    "end_time": 1797344749,
+                                    "alarm_type": 2,
+                                    "events_1": 2,
+                                }
+                            ]
+                        }
+                    },
+                }
+            ]
+        }
+    }
+
+    assert _parse_detection_times(response) == [
+        {
+            "start_time": 1797344737,
+            "end_time": 1797344749,
+            "alarm_type": 2,
+            "events": 2,
+        }
+    ]
+
+
+async def test_search_playback_clips_uses_the_app_server_passthrough() -> None:
+    bridge = _bridge()
+    bridge.async_tapo_services_sync = AsyncMock(
+        return_value=[
+            {
+                "method": "searchVideoWithUTC",
+                "result": {
+                    "playback": {
+                        "search_video_results": [
+                            {
+                                "search_video_results_1": {
+                                    "startTime": 1,
+                                    "endTime": 2,
+                                    "channel": 0,
+                                    "video_type": "2",
+                                }
+                            }
+                        ]
+                    }
+                },
+            }
+        ]
+    )
+
+    clips = await bridge.async_search_playback_clips(
+        {"deviceId": "abc", "deviceType": "SMART.IPCAMERA"},
+        100,
+        200,
+    )
+
+    assert clips[0]["start_time"] == 1
+    requests = bridge.async_tapo_services_sync.await_args.args[1]
+    search = requests[0]
+    assert search["method"] == "searchVideoWithUTC"
+    assert search["params"]["playback"]["search_video_with_utc"]["start_time"] == 100
+    assert search["params"]["playback"]["search_video_with_utc"]["end_time"] == 200
+
+
+async def test_search_dates_with_video_uses_the_app_server_passthrough() -> None:
+    bridge = _bridge()
+    bridge.async_tapo_services_sync = AsyncMock(
+        return_value=[
+            {
+                "method": "searchDateWithVideo",
+                "result": {
+                    "playback": {
+                        "search_results": [{"search_results_1": {"date": "20261215"}}]
+                    }
+                },
+            }
+        ]
+    )
+
+    dates = await bridge.async_search_dates_with_video(
+        {"deviceId": "abc"}, "20261201", "20261215"
+    )
+
+    assert dates == ["20261215"]

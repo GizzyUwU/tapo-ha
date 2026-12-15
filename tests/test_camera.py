@@ -7,10 +7,16 @@ import pytest
 
 from custom_components.tapo_cloud.camera import (
     CLIENT_BOUNDARY,
+    _ack_frame,
     _control_error,
     _control_frame,
+    _is_clip_end,
+    _is_clip_finished,
+    _playback_request,
+    _playback_stop_request,
     _preview_request,
     _read_part,
+    _read_part_ex,
     _relay_head,
 )
 
@@ -94,3 +100,76 @@ def test_preview_request_uses_the_selected_resolution() -> None:
     assert request["params"]["preview"]["resolutions"] == ["VGA"]
     assert request["params"]["preview"]["audio"] == ["default"]
     assert request["params"]["method"] == "get"
+
+
+def test_playback_request_matches_the_app_contract() -> None:
+    import json
+
+    request = json.loads(_playback_request(1, "player", 1797293633, 1797293653))
+
+    playback = request["params"]["playback"]
+    assert request["params"]["method"] == "get"
+    assert playback["client_id"] == 1
+    assert playback["player_id"] == "player"
+    assert playback["start_time"] == "1797293633"
+    assert playback["end_time"] == "1797293653"
+    assert playback["scale"] == "1/1"
+    assert playback["vod_type"] == 0
+
+
+def test_playback_stop_request_releases_the_session() -> None:
+    import json
+
+    request = json.loads(_playback_stop_request(1, 2))
+
+    assert request["params"]["method"] == "stop"
+    assert request["params"]["playback"]["client_id"] == 1
+    assert request["seq"] == 2
+
+
+def test_clip_finished_only_stops_on_a_finished_status() -> None:
+    assert _is_clip_finished(b'{"type":"notification","params":{"event_type":"stream_status","status":"finished"}}')
+    assert not _is_clip_finished(b'{"type":"notification","params":{"event_type":"stream_status","status":"start"}}')
+    assert not _is_clip_finished(b'{"type":"response","seq":1,"params":{"error_code":0,"session_id":"2"}}')
+
+
+def test_clip_end_uses_the_camera_wall_clock_pts() -> None:
+    assert _is_clip_end({"x-data-pts": "1797293653000"}, 1797293653)
+    assert not _is_clip_end({"x-data-pts": "1797293652999"}, 1797293653)
+    assert not _is_clip_end({}, 1797293653)
+
+
+def test_control_frame_uses_the_requested_window_size() -> None:
+    frame = _control_frame("{}", 50)
+
+    assert b"X-Data-Window-Size: 50" in frame
+    assert b"X-Data-Window-Size: 40" not in frame
+
+
+def test_ack_frame_acknowledges_the_data_window() -> None:
+    frame = _ack_frame("123", 25)
+
+    assert b"X-Data-Received: 25" in frame
+    assert b"X-Session-Id: 123" in frame
+    assert b'"event_type":"stream_sequence"' in frame
+
+
+async def test_read_part_ex_keeps_part_headers() -> None:
+    import asyncio
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        b"--device-stream-boundary--\r\n"
+        b"Content-Type: video/mp2t\r\n"
+        b"X-Data-Sequence: 7\r\n"
+        b"X-Session-Id: 42\r\n"
+        b"Content-Length: 4\r\n\r\n"
+        b"\x47\x00\x00\x00"
+    )
+    reader.feed_eof()
+
+    headers, payload = await _read_part_ex(reader)
+
+    assert headers["x-data-sequence"] == "7"
+    assert headers["x-session-id"] == "42"
+    assert payload == b"\x47\x00\x00\x00"

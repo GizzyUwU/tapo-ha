@@ -15,6 +15,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import RELAY_STREAM_TYPE_PLAYBACK
 from .const import CONF_TERM_ID, DOMAIN
 from .coordinator import TapoCloudCoordinator
 from .entity import TapoCloudEntity
@@ -52,13 +53,66 @@ def _preview_request(resolution: str) -> str:
     )
 
 
-def _control_frame(payload: str) -> bytes:
+def _playback_request(
+    user_id: int, player_id: str, start_time: int, end_time: int
+) -> str:
+    """The control frame that plays one SD-card clip.
+
+    The app uses the realtime ``playback`` request with ``auto_seek: 0``
+    so the camera starts exactly at ``start_time``. The clip is bounded
+    by the caller using the camera's ``X-Data-PTS`` timestamps.
+    """
+    return json.dumps(
+        {
+            "type": "request",
+            "seq": 1,
+            "params": {
+                "playback": {
+                    "audio_config": {
+                        "encode_type": "G711ulaw",
+                        "sample_rate": "16",
+                    },
+                    "auto_seek": 0,
+                    "auto_switch_date": "0",
+                    "channels": [0],
+                    "client_id": user_id,
+                    "event_type": [1, 2],
+                    "filter": True,
+                    "player_id": player_id,
+                    "scale": "1/1",
+                    "start_time": str(start_time),
+                    "end_time": str(end_time),
+                    "vod_type": 0,
+                },
+                "method": "get",
+            },
+        },
+        separators=(",", ":"),
+    )
+
+
+def _playback_stop_request(user_id: int, seq: int) -> str:
+    """The control frame that releases the camera's playback slot."""
+    return json.dumps(
+        {
+            "type": "request",
+            "seq": seq,
+            "params": {
+                "playback": {"client_id": user_id},
+                "method": "stop",
+            },
+        },
+        separators=(",", ":"),
+    )
+
+
+def _control_frame(payload: str, window_size: int = 40) -> bytes:
     """One client multipart part carrying a JSON request."""
     body = payload.encode()
     return (
         f"--{CLIENT_BOUNDARY}\r\n"
         "Content-Type: application/json\r\n"
-        "X-Data-Window-Size: 40\r\n"
+        f"X-Data-Window-Size: {window_size}\r\n"
         f"Content-Length: {len(body)}\r\n\r\n"
     ).encode() + body + b"\r\n"
 
@@ -128,6 +182,12 @@ async def _read_headers(reader: asyncio.StreamReader) -> dict[str, str]:
 
 async def _read_part(reader: asyncio.StreamReader) -> tuple[str, bytes]:
     """Read one device multipart part: boundary, headers, payload."""
+    headers, payload = await _read_part_ex(reader)
+    return headers.get("content-type", ""), payload
+
+
+async def _read_part_ex(reader: asyncio.StreamReader) -> tuple[dict[str, str], bytes]:
+    """Read one device multipart part and keep all of its headers."""
     while True:
         line = await _read_line(reader)
         if DEVICE_BOUNDARY in line:
@@ -140,7 +200,25 @@ async def _read_part(reader: asyncio.StreamReader) -> tuple[str, bytes]:
     if length > MAX_PART_SIZE:
         raise ValueError(f"Oversized multipart Content-Length {length}")
     payload = await reader.readexactly(length) if length else b""
-    return headers.get("content-type", ""), payload
+    return headers, payload
+
+
+def _ack_frame(session_id: str, sequence: int) -> bytes:
+    """Acknowledge a playback data window so the camera keeps sending."""
+    body = json.dumps(
+        {
+            "type": "notification",
+            "params": {"event_type": "stream_sequence"},
+        },
+        separators=(",", ":"),
+    ).encode()
+    return (
+        f"--{CLIENT_BOUNDARY}\r\n"
+        "Content-Type: application/json\r\n"
+        f"X-Data-Received: {sequence}\r\n"
+        f"X-Session-Id: {session_id}\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    ).encode() + body + b"\r\n"
 
 
 def _control_error(payload: bytes) -> int:
@@ -156,6 +234,22 @@ def _control_error(payload: bytes) -> int:
         return 0
     code = params.get("error_code", 0)
     return code if isinstance(code, int) else 0
+
+
+def _is_clip_finished(payload: bytes) -> bool:
+    """Whether a control part says the bounded clip is finished."""
+    return (
+        b"playback_done" in payload
+        or b"playfinished" in payload
+        or b'"status":"finished"' in payload
+        or b'"status": "finished"' in payload
+    )
+
+
+def _is_clip_end(headers: dict[str, str], end_time: int) -> bool:
+    """Whether a media part has reached the clip's requested end time."""
+    pts_text = headers.get("x-data-pts", "")
+    return pts_text.isdigit() and int(pts_text) >= end_time * 1000
 
 
 async def async_setup_entry(
@@ -217,6 +311,9 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
                 device_id, self._async_restart_relay
             )
         )
+        self._unregister_playback = coordinator.async_register_playback_listener(
+            device_id, self._async_restart_relay
+        )
 
     @property
     def use_stream_for_stills(self) -> bool:
@@ -236,6 +333,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
     async def async_will_remove_from_hass(self) -> None:
         await super().async_will_remove_from_hass()
         self._unregister_quality()
+        self._unregister_playback()
         await self._async_stop_relay()
         if self._server is not None:
             self._server.close()
@@ -347,33 +445,65 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             raise
         except Exception as err:  # noqa: BLE001 - a stream failure is not fatal
             _LOGGER.info(
-                "Live view for %s ended: %s: %s",
+                "%s for %s ended: %s: %s",
+                "Playback" if self.coordinator.playback_selection_for(self._device_id) else "Live view",
                 self.entity_id,
                 type(err).__name__,
                 err,
             )
         else:
-            _LOGGER.debug("Live view for %s ended", self.entity_id)
+            _LOGGER.debug(
+                "%s for %s ended",
+                "Playback" if self.coordinator.playback_selection_for(self._device_id) else "Live view",
+                self.entity_id,
+            )
         finally:
             # A restarted session has fresh timestamps, so viewers are
             # ended and reconnect to the new one instead of mixing both.
             self._end_viewers()
 
     async def _async_media_parts(self) -> AsyncIterator[bytes]:
-        """Yield MPEG-TS parts from one relay live-view session."""
+        """Yield MPEG-TS parts from one relay session (live or playback)."""
         device = self.device
         if device is None or self._ssl_context is None:
             return
-        track_id = f"preview-{device.device_id}"
-        relay = await self.coordinator.bridge.async_request_relay(
-            device.device_id,
-            device.device_type or "SMART.IPCAMERA",
-            track_id,
-        )
+        term_id = self.coordinator.entry.data[CONF_TERM_ID]
+        playback = self.coordinator.playback_selection_for(self._device_id)
+        if playback is not None:
+            user_id = playback.user_id or 1
+            if playback.user_id is None:
+                user_id = await self.coordinator.async_playback_user_id(
+                    self._device_id
+                ) or 1
+            track_id = f"playback-{device.device_id}-{playback.start_time}"
+            relay = await self.coordinator.bridge.async_request_relay(
+                device.device_id,
+                device.device_type or "SMART.IPCAMERA",
+                track_id,
+                stream_type=RELAY_STREAM_TYPE_PLAYBACK,
+            )
+            control_payload = _playback_request(
+                user_id,
+                f"{term_id}-{playback.start_time}",
+                playback.start_time,
+                playback.end_time,
+            )
+            control_window = 50
+        else:
+            user_id = None
+            track_id = f"preview-{device.device_id}"
+            relay = await self.coordinator.bridge.async_request_relay(
+                device.device_id,
+                device.device_type or "SMART.IPCAMERA",
+                track_id,
+            )
+            control_payload = _preview_request(
+                self.coordinator.stream_quality_for(device.device_id)
+            )
+            control_window = 40
         url = urlparse(relay["relayUrl"])
         host = url.netloc
         request_path = f"{url.path}?{url.query}&retryTime=0"
-        term_id = self.coordinator.entry.data[CONF_TERM_ID]
         reader, writer = await asyncio.open_connection(
             relay.get("relayIp") or host,
             443,
@@ -382,23 +512,20 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
             limit=READ_LIMIT,
         )
         _LOGGER.debug(
-            "Live view connected for %s (%s track %s)",
+            "%s connected for %s (%s track %s)",
+            "Playback" if playback else "Live view",
             self.entity_id,
             host,
             track_id,
         )
         first_part = True
+        session_id = ""
+        data_sequence = 0
         try:
             writer.write(
                 _relay_head(relay, track_id, request_path, host, term_id).encode()
             )
-            writer.write(
-                _control_frame(
-                    _preview_request(
-                        self.coordinator.stream_quality_for(device.device_id)
-                    )
-                )
-            )
+            writer.write(_control_frame(control_payload, control_window))
             await writer.drain()
             status = await _read_status(reader)
             await _read_headers(reader)
@@ -408,30 +535,55 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
                 )
                 return
             while True:
-                content_type, payload = await asyncio.wait_for(
-                    _read_part(reader), IDLE_TIMEOUT
+                headers, payload = await asyncio.wait_for(
+                    _read_part_ex(reader), IDLE_TIMEOUT
                 )
+                content_type = headers.get("content-type", "")
                 if "video/mp2t" in content_type:
                     if first_part:
                         first_part = False
                         _LOGGER.debug(
-                            "Live view first media part for %s: %s bytes",
+                            "%s first media part for %s: %s bytes",
+                            "Playback" if playback else "Live view",
                             self.entity_id,
                             len(payload),
                         )
+                    if playback:
+                        session_id = headers.get("x-session-id", session_id)
+                        sequence_text = headers.get("x-data-sequence", "")
+                        if sequence_text.isdigit():
+                            data_sequence = int(sequence_text)
+                        if session_id and data_sequence % 25 == 0 and data_sequence:
+                            writer.write(_ack_frame(session_id, data_sequence))
+                            await writer.drain()
                     yield payload
+                    if playback and _is_clip_end(headers, playback.end_time):
+                        return
                 elif "application/json" in content_type:
                     code = _control_error(payload)
                     if code:
                         _LOGGER.warning(
-                            "Camera refused live view for %s (error code %s)",
+                            "Camera refused %s for %s (error code %s)",
+                            "playback" if playback else "live view",
                             self.entity_id,
                             code,
                         )
                         return
+                    if playback and _is_clip_finished(payload):
+                        return
         except (TimeoutError, asyncio.IncompleteReadError, OSError) as err:
-            _LOGGER.info("Live view stream ended for %s: %s", self.entity_id, err)
+            _LOGGER.info(
+                "%s stream ended for %s: %s",
+                "Playback" if playback else "Live view",
+                self.entity_id,
+                err,
+            )
         finally:
+            if playback and user_id is not None:
+                with contextlib.suppress(Exception):
+                    writer.write(_control_frame(_playback_stop_request(user_id, 2), 50))
+                    await writer.drain()
+                self.coordinator.playback_selection.pop(self._device_id, None)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()

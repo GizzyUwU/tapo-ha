@@ -65,6 +65,7 @@ PATH_TAPO_PASSTHROUGH = "/api/v2/common/passthrough"
 PATH_APP_SERVICE_URL = "/api/v2/common/getAppServiceUrl"
 PATH_APP_NOTIFICATIONS = "/api/v2/common/getAppNotificationByPage"
 PATH_THING_SHADOWS = "/v1/things/shadows"
+PATH_SERVICES_SYNC = "/v1/things/{device_id}/services-sync"
 
 # The Tapo app reads device presence from its own app-server (the "NBU"
 # service), not from the legacy account cloud: a shared camera/doorbell can
@@ -73,6 +74,8 @@ PATH_THING_SHADOWS = "/v1/things/shadows"
 # _async_nbu_get). Decoded from the Tapo Android app.
 NBU_SERVICE_ID = "nbu.iot-app-server.app-v2"
 NBU_APP_VER = "3.20.753"
+# The app's camera services-sync calls advertise the current Tapo client.
+NBU_SERVICES_APP_VER = "3.23.114"
 NBU_PAGE_SIZE = 20
 NBU_MAX_PAGES = 50
 
@@ -81,6 +84,7 @@ NBU_MAX_PAGES = 50
 # address or camera password is involved.
 CIPC_SERVICE_ID = "cipc.api"
 RELAY_STREAM_TYPE_PREVIEW = 0
+RELAY_STREAM_TYPE_PLAYBACK = 1
 RELAY_RESOLUTION_HD = "HD"
 
 # The Tapo app surfaces camera and doorbell detections (motion, person,
@@ -253,6 +257,113 @@ def _prepare_device(device: dict[str, Any], cloud_type: str) -> None:
         device["alias"] = _decode_alias(alias)
 
 
+def _iter_response_results(response: Any) -> list[dict[str, Any]]:
+    """Flatten ``multipleRequest`` response items from an answer."""
+    if isinstance(response, list):
+        return [item for item in response if isinstance(item, dict)]
+    if not isinstance(response, dict):
+        return []
+    result = response.get("result")
+    if not isinstance(result, dict):
+        return []
+    responses = result.get("responses")
+    if not isinstance(responses, list):
+        return []
+    return [item for item in responses if isinstance(item, dict)]
+
+
+def _iter_nested_entries(value: Any) -> list[dict[str, Any]]:
+    """Collect Tapo's ``foo_1``/``foo_2`` list-shaped maps."""
+    if isinstance(value, dict):
+        return [value]
+    if not isinstance(value, list):
+        return []
+    entries: list[dict[str, Any]] = []
+    for item in value:
+        if isinstance(item, dict):
+            entries.extend(entry for entry in item.values() if isinstance(entry, dict))
+    return entries
+
+
+def _parse_playback_clips(response: Any) -> list[dict[str, Any]]:
+    """Parse ``searchVideoWithUTC`` results into clip dicts."""
+    clips: list[dict[str, Any]] = []
+    for item in _iter_response_results(response):
+        result = item.get("result")
+        if not isinstance(result, dict):
+            continue
+        playback = result.get("playback")
+        if not isinstance(playback, dict):
+            continue
+        raw_clips = playback.get("search_video_results")
+        for entry in _iter_nested_entries(raw_clips):
+            try:
+                start_time = int(entry.get("startTime"))
+                end_time = int(entry.get("endTime"))
+            except (TypeError, ValueError):
+                continue
+            if end_time <= start_time:
+                continue
+            clips.append(
+                {
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "channel": int(entry.get("channel") or 0),
+                    "video_type": str(entry.get("video_type") or ""),
+                }
+            )
+    clips.sort(key=lambda clip: (clip["start_time"], clip["end_time"]))
+    return clips
+
+
+def _parse_detection_times(response: Any) -> list[dict[str, Any]]:
+    """Parse ``searchDetectionList`` results into event-span dicts."""
+    events: list[dict[str, Any]] = []
+    for item in _iter_response_results(response):
+        result = item.get("result")
+        if not isinstance(result, dict):
+            continue
+        playback = result.get("playback")
+        if not isinstance(playback, dict):
+            continue
+        raw_events = playback.get("search_detection_list")
+        for entry in _iter_nested_entries(raw_events):
+            try:
+                start_time = int(entry.get("start_time"))
+                end_time = int(entry.get("end_time"))
+            except (TypeError, ValueError):
+                continue
+            if end_time < start_time:
+                continue
+            events.append(
+                {
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "alarm_type": int(entry.get("alarm_type") or 0),
+                    "events": int(entry.get("events_1") or 0),
+                }
+            )
+    events.sort(key=lambda event: event["start_time"], reverse=True)
+    return events
+
+
+def _parse_video_dates(response: Any) -> list[str]:
+    """Parse ``searchDateWithVideo`` results into unique ``YYYYMMDD`` dates."""
+    dates: set[str] = set()
+    for item in _iter_response_results(response):
+        result = item.get("result")
+        if not isinstance(result, dict):
+            continue
+        playback = result.get("playback")
+        if not isinstance(playback, dict):
+            continue
+        for entry in _iter_nested_entries(playback.get("search_results")):
+            date = entry.get("date")
+            if isinstance(date, str) and len(date) == 8 and date.isdigit():
+                dates.add(date)
+    return sorted(dates, reverse=True)
+
+
 class TPLinkCloud:
     """Client for one of the two TP-Link clouds ("kasa" or "tapo")."""
 
@@ -299,6 +410,11 @@ class TPLinkCloud:
             "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 14; Pixel Build/UP1A)",
             "Content-Type": "application/json;charset=UTF-8",
         }
+
+    @property
+    def term_id(self) -> str:
+        """Stable terminal/player id used by the Tapo clients."""
+        return self._term_id
 
     async def _post(
         self,
@@ -475,24 +591,35 @@ class TPLinkCloud:
         """Resolve the Tapo app-server ("NBU") host for this account."""
         return await self.async_resolve_service(NBU_SERVICE_ID)
 
+    def _nbu_headers(
+        self,
+        *,
+        app_version: str = NBU_APP_VER,
+        ospf: str = "Android 14",
+        locale: str = "en_US",
+        user_agent: str | None = None,
+    ) -> dict[str, str]:
+        if not self.token:
+            raise TPLinkTokenExpiredError("No Tapo auth token")
+        return {
+            "Authorization": f"ut|{self.token}",
+            "app-cid": f"app:{self._app_type}:{self._term_id}",
+            "x-app-name": self._app_type,
+            "x-app-version": app_version,
+            "x-term-id": self._term_id,
+            "x-ospf": ospf,
+            "x-net-type": "wifi",
+            "x-strict": "0",
+            "x-locale": locale,
+            "User-Agent": user_agent
+            or f"{self._app_type}/{app_version}(Pixel/;{ospf})",
+        }
+
     async def _nbu_get(
         self, app_server_url: str, url_path: str, params: dict[str, Any]
     ) -> dict[str, Any]:
         """GET from the Tapo app-server (bare JSON, ``ut|`` bearer auth)."""
-        if not self.token:
-            raise TPLinkTokenExpiredError("No Tapo auth token")
-        headers = {
-            "Authorization": f"ut|{self.token}",
-            "app-cid": f"app:{self._app_type}:{self._term_id}",
-            "x-app-name": self._app_type,
-            "x-app-version": NBU_APP_VER,
-            "x-term-id": self._term_id,
-            "x-ospf": "Android 14",
-            "x-net-type": "wifi",
-            "x-strict": "0",
-            "x-locale": "en_US",
-            "User-Agent": f"{self._app_type}/{NBU_APP_VER}(Pixel/;Android 14)",
-        }
+        headers = self._nbu_headers()
         try:
             async with self._session.get(
                 f"{app_server_url.rstrip('/')}{url_path}",
@@ -515,6 +642,95 @@ class TPLinkCloud:
             raise TPLinkCloudError(
                 f"Connection error calling the Tapo app-server: {err}"
             ) from err
+
+    async def _nbu_post(
+        self,
+        app_server_url: str,
+        url_path: str,
+        body: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """POST to the Tapo app-server (bare JSON, ``ut|`` bearer auth)."""
+        post_headers = {
+            **(headers or self._nbu_headers()),
+            "Content-Type": "application/json; charset=UTF-8",
+        }
+        try:
+            async with self._session.post(
+                f"{app_server_url.rstrip('/')}{url_path}",
+                data=json.dumps(body).encode(),
+                headers=post_headers,
+                ssl=self._ssl,
+                timeout=REQUEST_TIMEOUT,
+            ) as response:
+                if response.status in (401, 403):
+                    raise TPLinkTokenExpiredError(
+                        "Tapo app-server rejected the token "
+                        f"(HTTP {response.status})"
+                    )
+                if response.status != 200:
+                    text = await response.text()
+                    raise TPLinkCloudError(
+                        f"HTTP {response.status} from {url_path}: "
+                        f"{response.reason} {text[:200]}"
+                    )
+                return await response.json(content_type=None)
+        except (TimeoutError, aiohttp.ClientError) as err:
+            raise TPLinkCloudError(
+                f"Connection error calling the Tapo app-server: {err}"
+            ) from err
+
+    async def async_services_sync(
+        self,
+        app_server_url: str,
+        device_id: str,
+        requests: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Run device methods through the Tapo app-server's passthrough.
+
+        This is the endpoint the app uses for camera/doorbell methods,
+        including the SD-card playback index. The legacy account-cloud
+        passthrough reports these devices offline.
+        """
+        body = {
+            "inputParams": {
+                "requestData": {
+                    "method": "multipleRequest",
+                    "params": {"requests": requests},
+                }
+            },
+            "serviceId": "passthrough",
+        }
+        payload = await self._nbu_post(
+            app_server_url,
+            PATH_SERVICES_SYNC.format(device_id=device_id),
+            body,
+            headers=self._nbu_headers(
+                app_version=NBU_SERVICES_APP_VER,
+                ospf="Android 16",
+                locale="en_GB",
+                user_agent=(
+                    f"{self._app_type}/{NBU_SERVICES_APP_VER}"
+                    "(SM-S711B/;Android 16)"
+                ),
+            ),
+        )
+        output = payload.get("outputParams")
+        data = output.get("responseData") if isinstance(output, dict) else None
+        if isinstance(data, str):
+            data = json.loads(data)
+        if not isinstance(data, dict):
+            raise TPLinkCloudError("Tapo device did not answer")
+        error_code = data.get("error_code")
+        if error_code not in (0, None):
+            raise TPLinkCloudError(
+                f"Tapo device rejected the request ({error_code})",
+                error_code=error_code if isinstance(error_code, int) else None,
+            )
+        result = data.get("result")
+        responses = result.get("responses") if isinstance(result, dict) else None
+        return [item for item in responses or [] if isinstance(item, dict)]
 
     async def async_get_thing_shadows(
         self, app_server_url: str, thing_names: list[str]
@@ -600,12 +816,14 @@ class TPLinkCloud:
         device_type: str,
         track_id: str,
         resolution: str = RELAY_RESOLUTION_HD,
+        stream_type: int = RELAY_STREAM_TYPE_PREVIEW,
     ) -> dict[str, Any]:
         """Ask the cloud relay for a media session to a camera.
 
         This is the app's own remote live-view path: the relay API takes
         the raw account token (no ``ut|`` prefix) and answers with the
-        stream address plus a short-lived relay token.
+        stream address plus a short-lived relay token. ``stream_type`` 0
+        is the live preview; 1 opens the SD-card playback channel.
         """
         cipc_url = await self.async_get_cipc_url()
         body = {
@@ -625,7 +843,7 @@ class TPLinkCloud:
             "preConnection": 0,
             "resolution": resolution,
             "rootCaVer": "1",
-            "streamType": RELAY_STREAM_TYPE_PREVIEW,
+            "streamType": stream_type,
             "trackId": track_id,
         }
         headers = {
@@ -884,6 +1102,25 @@ class TPLinkCloudBridge:
             )
         return self._nbu_host
 
+    async def async_tapo_services_sync(
+        self, device: dict[str, Any], requests: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Run camera methods through the Tapo app-server passthrough."""
+        app_server = await self._async_app_server()
+        device_id = device["deviceId"]
+        try:
+            return await self._async_call(
+                self.tapo,
+                lambda: self.tapo.async_services_sync(
+                    app_server, device_id, requests
+                ),
+            )
+        except TPLinkCloudError:
+            # The host is per account and may move; resolve it again on
+            # the next call instead of failing forever.
+            self._nbu_host = None
+            raise
+
     async def async_tapo_things(self) -> dict[str, dict[str, Any]]:
         """Devices as the Tapo app sees them, keyed by device id.
 
@@ -938,12 +1175,13 @@ class TPLinkCloudBridge:
         device_type: str,
         track_id: str,
         resolution: str = RELAY_RESOLUTION_HD,
+        stream_type: int = RELAY_STREAM_TYPE_PREVIEW,
     ) -> dict[str, Any]:
         """Open a cloud relay media session for a camera, refreshing if needed."""
         return await self._async_call(
             self.tapo,
             lambda: self.tapo.async_request_relay(
-                device_id, device_type, track_id, resolution
+                device_id, device_type, track_id, resolution, stream_type
             ),
         )
 
@@ -970,3 +1208,129 @@ class TPLinkCloudBridge:
             cloud,
             lambda: cloud.async_passthrough(app_server_url, device_id, request_data),
         )
+
+    async def async_get_playback_user_id(
+        self, device: dict[str, Any]
+    ) -> int | None:
+        """The camera's playback client id, as the app fetches before playing.
+
+        Older firmware answers this as ``user_id`` on the response result;
+        the app tolerates a missing id and falls back to 1.
+        """
+        try:
+            responses = await self.async_tapo_services_sync(
+                device,
+                [
+                    {
+                        "method": "getUserID",
+                        "params": {"system": {"get_user_id": "null"}},
+                    }
+                ],
+            )
+        except TPLinkCloudError:
+            return None
+        for response in responses:
+            result = response.get("result")
+            if not isinstance(result, dict):
+                continue
+            raw = result.get("user_id")
+            if raw is None:
+                system = result.get("system")
+                if isinstance(system, dict):
+                    get_user_id = system.get("get_user_id")
+                    if isinstance(get_user_id, dict):
+                        raw = get_user_id.get("user_id")
+            try:
+                user_id = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if user_id:
+                return user_id
+        return None
+
+    async def async_search_playback_clips(
+        self,
+        device: dict[str, Any],
+        start_time: int,
+        end_time: int,
+        channel: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Recorded SD-card video spans overlapping ``[start_time, end_time]``.
+
+        This is the app's playback browsing call: the device answers with
+        ``search_video_results`` entries carrying absolute UTC ``startTime``
+        and ``endTime`` epoch seconds.
+        """
+        responses = await self.async_tapo_services_sync(
+            device,
+            [
+                {
+                    "method": "searchVideoWithUTC",
+                    "params": {
+                        "playback": {
+                            "search_video_with_utc": {
+                                "channel": channel,
+                                "end_index": 999999999,
+                                "end_time": int(end_time),
+                                "player_id": self.tapo.term_id,
+                                "start_index": 0,
+                                "start_time": int(start_time),
+                            }
+                        }
+                    },
+                }
+            ],
+        )
+        return _parse_playback_clips(responses)
+
+    async def async_search_detection_times(
+        self,
+        device: dict[str, Any],
+        start_time: int,
+        end_time: int,
+        channel: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Detection spans (motion/person/…) over a time window."""
+        responses = await self.async_tapo_services_sync(
+            device,
+            [
+                {
+                    "method": "searchDetectionList",
+                    "params": {
+                        "playback": {
+                            "search_detection_list": {
+                                "channel": channel,
+                                "end_index": 999999999,
+                                "end_time": int(end_time),
+                                "start_index": 0,
+                                "start_time": int(start_time),
+                            }
+                        }
+                    },
+                }
+            ],
+        )
+        return _parse_detection_times(responses)
+
+    async def async_search_dates_with_video(
+        self, device: dict[str, Any], start_date: str, end_date: str, channel: int = 0
+    ) -> list[str]:
+        """Camera-local dates (``YYYYMMDD``) that contain recordings."""
+        responses = await self.async_tapo_services_sync(
+            device,
+            [
+                {
+                    "method": "searchDateWithVideo",
+                    "params": {
+                        "playback": {
+                            "search_year_utility": {
+                                "channel": [channel],
+                                "end_date": str(end_date),
+                                "start_date": str(start_date),
+                            }
+                        }
+                    },
+                }
+            ],
+        )
+        return _parse_video_dates(responses)

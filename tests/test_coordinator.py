@@ -12,6 +12,8 @@ from custom_components.tapo_cloud.api import TPLinkCloudError
 from custom_components.tapo_cloud.coordinator import (
     CloudDevice,
     CloudNotification,
+    PlaybackClip,
+    PlaybackSelection,
     TapoCloudCoordinator,
 )
 
@@ -34,6 +36,7 @@ def _notification_coordinator(bridge: MagicMock) -> TapoCloudCoordinator:
     coordinator.bridge = bridge
     coordinator.notifications = []
     coordinator.last_snapshot = {}
+    coordinator.event_history = {}
     coordinator._seen_notifications = deque(maxlen=10)
     coordinator._seen_notification_keys = set()
     coordinator._notification_total = 0
@@ -67,6 +70,26 @@ def _notification_bridge(page: dict) -> MagicMock:
     bridge = MagicMock()
     bridge.async_get_notifications = AsyncMock(return_value=page)
     return bridge
+
+
+def _playback_coordinator(bridge: MagicMock) -> TapoCloudCoordinator:
+    """A coordinator with only the playback browsing state."""
+    coordinator = object.__new__(TapoCloudCoordinator)
+    coordinator.bridge = bridge
+    coordinator.data = {
+        "camera": CloudDevice(
+            info={
+                "deviceId": "camera",
+                "deviceType": "SMART.IPCAMERA",
+                "appServerUrl": "https://app.example",
+            }
+        )
+    }
+    coordinator._playback_cache = {}
+    coordinator.playback_selection = {}
+    coordinator._playback_user_ids = {}
+    coordinator._playback_listeners = {}
+    return coordinator
 
 
 def _bridge(devices: list[dict]) -> MagicMock:
@@ -302,9 +325,31 @@ async def test_new_notifications_are_reported_once() -> None:
 
     await TapoCloudCoordinator._async_fetch_notifications(coordinator)
     assert [event.msg_id for event in coordinator.notifications] == ["new-1"]
+    # The snapshot was also recorded in per-device history for media browsing.
+    assert [n.msg_id for n in coordinator.event_history["doorbell"]] == ["new-1"]
 
     await TapoCloudCoordinator._async_fetch_notifications(coordinator)
     assert coordinator.notifications == []
+
+
+async def test_event_history_keeps_multiple_snapshots_newest_first() -> None:
+    bridge = _notification_bridge(
+        {
+            "notifications": [
+                _notification("old-1", "Motion", sent_ms=1_797_000_000_000),
+                _notification("new-1", "PersonDetected", sent_ms=1_797_000_100_000),
+            ],
+            "total": 2,
+            "hasNextPage": False,
+            "currentIndex": 1,
+        }
+    )
+    coordinator = _notification_coordinator(bridge)
+    coordinator._notifications_seeded = True
+
+    await TapoCloudCoordinator._async_fetch_notifications(coordinator)
+
+    assert [n.msg_id for n in coordinator.event_history["doorbell"]] == ["new-1", "old-1"]
 
 
 async def test_notification_failure_is_logged_once_and_keeps_the_last_events(
@@ -348,3 +393,34 @@ async def test_device_shadow_is_stored_per_device() -> None:
     await TapoCloudCoordinator._async_fetch_shadows(coordinator, devices)
 
     assert devices["doorbell"].shadow["reported"]["batteryRemainingPercent"] == 79
+
+
+async def test_playback_clips_are_cached_per_window() -> None:
+    bridge = MagicMock()
+    bridge.async_search_playback_clips = AsyncMock(
+        return_value=[{"start_time": 1, "end_time": 2, "channel": 0}]
+    )
+    coordinator = _playback_coordinator(bridge)
+
+    first = await coordinator.async_playback_clips("camera", 10, 20)
+    second = await coordinator.async_playback_clips("camera", 10, 20)
+
+    assert first == second
+    assert first[0] == PlaybackClip(
+        start_time=1, end_time=2, channel=0, video_type=""
+    )
+    assert bridge.async_search_playback_clips.await_count == 1
+
+
+async def test_playback_selection_restarts_the_camera_listener() -> None:
+    coordinator = _playback_coordinator(MagicMock())
+    listener = AsyncMock()
+    coordinator.async_register_playback_listener("camera", listener)
+
+    await coordinator.async_select_playback(
+        "camera", PlaybackSelection(start_time=1, end_time=2)
+    )
+    await coordinator.async_clear_playback("camera")
+
+    assert listener.await_count == 2
+    assert coordinator.playback_selection_for("camera") is None
