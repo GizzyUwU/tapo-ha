@@ -250,6 +250,31 @@ def _new_clips(
     return [clip for clip in clips if clip.end_time > started]
 
 
+def _not_found_reason(
+    raw: list[PlaybackClip],
+    finished: list[PlaybackClip],
+    started: int | None,
+    include_past: bool,
+) -> str:
+    """Explain why a save-event call found nothing to download.
+
+    The reason is surfaced through the bus event so automations can react
+    differently (e.g. ``still_recording`` → try again in a minute, vs
+    ``no_recording`` → give up).
+    """
+    if not raw:
+        return "no_recording"
+    if not finished:
+        return "still_recording"
+    if (
+        started is not None
+        and not include_past
+        and not _new_clips(finished, started, include_past)
+    ):
+        return "older_than_tracking"
+    return "no_recording"
+
+
 async def _async_save_event_clip(hass: HomeAssistant, call: ServiceCall) -> None:
     """Download the SD-card clip around an event and announce where it is."""
     device_id = _device_id_from_call(hass, call)
@@ -284,36 +309,41 @@ async def _async_save_event_clip(hass: HomeAssistant, call: ServiceCall) -> None
         started = marks.mark_started(device_id)
         await marks.async_save()
     deadline = time.monotonic() + wait
-    ready: list[PlaybackClip] = []
+    last_clips: list[PlaybackClip] = []
+    last_finished: list[PlaybackClip] = []
+    last_ready: list[PlaybackClip] = []
     while True:
         # force=True bypasses the short browse cache so a segment that was
         # still being written on the previous poll can now be seen.
-        clips = await coordinator.async_playback_clips(
+        last_clips = await coordinator.async_playback_clips(
             device_id, timestamp - before, timestamp + after, force=True
         )
-        if not clips and (before, after) != (FALLBACK_BEFORE, FALLBACK_AFTER):
+        if not last_clips and (before, after) != (FALLBACK_BEFORE, FALLBACK_AFTER):
             # Camera clocks can drift from the cloud notification clock.
-            clips = await coordinator.async_playback_clips(
+            last_clips = await coordinator.async_playback_clips(
                 device_id,
                 timestamp - FALLBACK_BEFORE,
                 timestamp + FALLBACK_AFTER,
                 force=True,
             )
-        ready = _new_clips(
-            _finished_clips(clips), started, include_past
-        )
-        if ready or time.monotonic() >= deadline:
+        last_finished = _finished_clips(last_clips)
+        last_ready = _new_clips(last_finished, started, include_past)
+        if last_ready or time.monotonic() >= deadline:
             break
-        await asyncio.sleep(min(POLL_INTERVAL, deadline - time.monotonic()))
-    if not ready:
+        sleep_for = min(POLL_INTERVAL, deadline - time.monotonic())
+        await asyncio.sleep(max(0.0, sleep_for))
+    if not last_ready:
         _LOGGER.warning(
             "No SD-card recording found for %s around %s", device_id, timestamp
+        )
+        reason = _not_found_reason(
+            last_clips, last_finished, started, include_past
         )
         hass.bus.async_fire(
             EVENT_CLIP_SAVED,
             {
                 "status": "not_found",
-                "reason": "older_than_tracking" if clips else "no_recording",
+                "reason": reason,
                 "device_id": device_id,
                 "timestamp": timestamp,
                 "event_type": call.data.get(FIELD_EVENT_TYPE),
@@ -321,7 +351,7 @@ async def _async_save_event_clip(hass: HomeAssistant, call: ServiceCall) -> None
         )
         return
 
-    clip = _select_clip(ready, timestamp)
+    clip = _select_clip(last_ready, timestamp)
     path = await async_get_clip_file(
         store, coordinator, device_id, clip.start_time, clip.end_time
     )
@@ -369,6 +399,7 @@ async def _async_download_recent_clips(hass: HomeAssistant, call: ServiceCall) -
     await marks.async_load()
     now = int(time.time())
     saved: list[dict[str, Any]] = []
+    dirty = False
     for coordinator in coordinators:
         for current_id in coordinator.data or {}:
             if device_id and current_id != device_id:
@@ -376,7 +407,7 @@ async def _async_download_recent_clips(hass: HomeAssistant, call: ServiceCall) -
             started = marks.started_at(current_id)
             if started is None:
                 started = marks.mark_started(current_id)
-                await marks.async_save()
+                dirty = True
                 _LOGGER.info(
                     "Only new recordings will be downloaded for %s from now on",
                     current_id,
@@ -399,6 +430,8 @@ async def _async_download_recent_clips(hass: HomeAssistant, call: ServiceCall) -
                         ),
                     }
                 )
+    if dirty:
+        await marks.async_save()
     hass.bus.async_fire(
         EVENT_CLIPS_SYNCED,
         {"count": len(saved), "lookback": lookback, "clips": saved},
