@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.const import ATTR_ENTITY_ID
+from homeassistant.const import ATTR_DEVICE_ID, ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
@@ -178,10 +178,30 @@ def _coordinator_for(
 
 @callback
 def _device_id_from_call(hass: HomeAssistant, call: ServiceCall) -> str | None:
-    """Resolve a device id from an explicit field or a service target."""
+    """Resolve a Tapo device id from the service call."""
+    # Explicit data.device_id takes precedence
     device_id = call.data.get(FIELD_DEVICE_ID)
     if device_id:
         return str(device_id)
+    
+    # Check for HA device_id in target
+    ha_device_id = call.target.get(ATTR_DEVICE_ID)
+    if ha_device_id:
+        if isinstance(ha_device_id, str):
+            ha_device_ids = [ha_device_id]
+        else:
+            ha_device_ids = ha_device_id
+        
+        dev_reg = dr.async_get(hass)
+        for device_registry_id in ha_device_ids:
+            device_entry = dev_reg.async_get(device_registry_id)
+            if device_entry:
+                # Find Tapo identifier from device entry
+                for domain, identifier in device_entry.identifiers:
+                    if domain == DOMAIN:
+                        return identifier
+    
+    # Fall back to entity_id resolution
     entity_ids = call.target.get(ATTR_ENTITY_ID) or []
     if isinstance(entity_ids, str):
         entity_ids = [entity_ids]

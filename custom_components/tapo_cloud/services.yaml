@@ -5,6 +5,8 @@ save_event_clip:
     entity:
       integration: tapo_cloud
       domain: event
+    device:
+      integration: tapo_cloud
   fields:
     device_id:
       name: Device ID

@@ -89,6 +89,40 @@ you can hand to `media_player.play_media`. `not_found` carries `reason`
 (`no_recording`, or `older_than_tracking` when the clip predates the tracking
 boundary — pass `include_past: true` to fetch those too).
 
+## Using device targets instead of device_id
+
+Both services accept Home Assistant device targets, so you don't need to know
+the long Tapo device ID. You can use `target.device_id` (from the device
+registry) or `target.entity_id`:
+
+```yaml
+alias: Save Tapo event clip using device target
+mode: queued
+max: 10
+trigger:
+  - platform: state
+    entity_id:
+      - event.front_doorbell_doorbell
+      - event.front_camera_detection
+condition:
+  - condition: template
+    value_template: "{{ trigger.to_state.state not in ['unknown', 'unavailable'] }}"
+action:
+  - service: tapo_cloud.save_event_clip
+    target:
+      device_id: "{{ trigger.to_state.device_id }}"
+    data:
+      timestamp: "{{ trigger.to_state.attributes.timestamp or trigger.to_state.state }}"
+      event_type: "{{ trigger.to_state.attributes.event_type }}"
+      before: 5
+      after: 15
+      wait: 30
+```
+
+The service resolves the Tapo device ID from the device registry automatically.
+This is cleaner than manually specifying `device_id: 803C3E...` in the data
+section.
+
 ## Optional: notify when the sweep saves something
 
 ```yaml
