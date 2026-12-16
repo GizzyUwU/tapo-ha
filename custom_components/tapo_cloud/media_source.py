@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from homeassistant.components.camera import async_request_stream, get_camera_from_entity_id
 from homeassistant.components.media_player import MediaClass, MediaType
 from homeassistant.components.media_source import (
     BrowseMediaSource,
@@ -25,18 +24,17 @@ from homeassistant.components.media_source import (
     Unresolvable,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.network import NoURLAvailableError, get_url
 
 from .const import DOMAIN
+from .clip import ClipStore
 from .coordinator import (
     CloudNotification,
     PlaybackClip,
-    PlaybackSelection,
     TapoCloudCoordinator,
 )
 
 MIME_TYPE_IMAGE = "image/jpeg"
+MIME_TYPE_MP4 = "video/mp4"
 # The HA frontend's browser media dialog only routes this exact type to
 # its HLS player.
 MIME_TYPE_HLS = "application/x-mpegURL"
@@ -278,7 +276,7 @@ class TapoCloudMediaSource(MediaSource):
                 domain=DOMAIN,
                 identifier=_clip_identifier(device_id, clip),
                 media_class=MediaClass.VIDEO,
-                media_content_type=MIME_TYPE_HLS,
+                media_content_type=MIME_TYPE_MP4,
                 title=_clip_title(clip),
                 can_play=True,
                 can_expand=False,
@@ -355,13 +353,17 @@ class TapoCloudMediaSource(MediaSource):
             raise Unresolvable("Malformed Tapo clip identifier") from err
         if end_time <= start_time:
             raise Unresolvable("Tapo clip has an empty time span")
-        await coordinator.async_select_playback(
-            device_id,
-            PlaybackSelection(start_time=start_time, end_time=end_time),
+        store = self._clip_store()
+        token = store.issue_token(device_id, start_time, end_time)
+        # Return a relative URL so the browser loads the clip through the
+        # same origin it is already using to reach Home Assistant. An
+        # absolute get_url() would pin the internal/docker address and fail
+        # for clients connecting via the external URL.
+        url = (
+            f"/api/tapo_cloud/clip/"
+            f"{device_id}/{start_time}/{end_time}?token={token}"
         )
-        return await self._camera_stream(
-            device_id, query=f"clip={start_time}-{end_time}"
-        )
+        return PlayMedia(url, MIME_TYPE_MP4)
 
     def _resolve_snapshot(self, device_id: str, key: str) -> PlayMedia:
         coordinator = self._coordinator_for(device_id)
@@ -370,34 +372,13 @@ class TapoCloudMediaSource(MediaSource):
             raise Unresolvable("Tapo event snapshot is no longer available")
         return PlayMedia(notification.image_url, MIME_TYPE_IMAGE)
 
-    async def _camera_stream(
-        self, device_id: str, query: str | None = None
-    ) -> PlayMedia:
-        entity_id = self._camera_entity_id(device_id)
-        if entity_id is None:
-            raise Unresolvable("Tapo camera entity is not available")
-        # Home Assistant keeps one Stream object per camera and reuses its
-        # HLS token. A clip must get a fresh stream, otherwise the player
-        # keeps showing the previously selected recording.
-        camera = get_camera_from_entity_id(self.hass, entity_id)
-        if camera.stream is not None:
-            await camera.stream.stop()
-            camera.stream = None
-        url = await async_request_stream(self.hass, entity_id, "hls")
-        if url.startswith("/"):
-            try:
-                url = get_url(self.hass).rstrip("/") + url
-            except NoURLAvailableError:
-                pass
-        if query:
-            url = f"{url}?{query}"
-        return PlayMedia(url, MIME_TYPE_HLS)
-
-    def _camera_entity_id(self, device_id: str) -> str | None:
-        registry = er.async_get(self.hass)
-        return registry.async_get_entity_id(
-            "camera", DOMAIN, f"{device_id}_camera"
-        )
+    def _clip_store(self) -> ClipStore:
+        domain_data = self.hass.data.setdefault(DOMAIN, {})
+        store = domain_data.get("clip_store")
+        if store is None:
+            store = ClipStore(self.hass)
+            domain_data["clip_store"] = store
+        return store
 
     def _notification(
         self, coordinator: TapoCloudCoordinator | None, device_id: str, key: str

@@ -17,13 +17,14 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import RELAY_STREAM_TYPE_PLAYBACK
 from .const import CONF_TERM_ID, DOMAIN
-from .coordinator import TapoCloudCoordinator
+from .coordinator import PlaybackSelection, TapoCloudCoordinator
 from .entity import TapoCloudEntity
 
 _LOGGER = logging.getLogger(__name__)
 
 CLIENT_BOUNDARY = "--client-stream-boundary--"
 DEVICE_BOUNDARY = "--device-stream-boundary--"
+ACK_WINDOW = 25
 # Seconds without a media part before the relay is considered finished.
 IDLE_TIMEOUT = 15.0
 MAX_PART_SIZE = 64 << 20
@@ -221,6 +222,11 @@ def _ack_frame(session_id: str, sequence: int) -> bytes:
     ).encode() + body + b"\r\n"
 
 
+def _should_ack(session_id: str, data_sequence: int, last_acked: int) -> bool:
+    """Whether the camera's data window needs an acknowledgement."""
+    return bool(session_id) and data_sequence - last_acked >= ACK_WINDOW
+
+
 def _control_error(payload: bytes) -> int:
     """The device's error code from a JSON control answer, or 0."""
     try:
@@ -306,6 +312,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
         self._viewers: set[asyncio.Queue[bytes | None]] = set()
         self._relay_task: asyncio.Task | None = None
         self._relay_stop_task: asyncio.Task | None = None
+        self._relay_lock = asyncio.Lock()
         self._unregister_quality = (
             coordinator.async_register_stream_quality_listener(
                 device_id, self._async_restart_relay
@@ -317,8 +324,12 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
 
     @property
     def use_stream_for_stills(self) -> bool:
-        """Let Home Assistant pull stills from the live stream."""
-        return True
+        """Let Home Assistant pull stills from the live stream.
+
+        During clip playback an extra still viewer would join the same
+        relay mid-stream and could trigger a restart that drops the clip.
+        """
+        return self.coordinator.playback_selection_for(self._device_id) is None
 
     async def stream_source(self) -> str | None:
         await self._async_ensure_server()
@@ -424,6 +435,10 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
         await self._async_stop_relay_task()
 
     async def _async_ensure_relay(self) -> None:
+        async with self._relay_lock:
+            await self._async_ensure_relay_locked()
+
+    async def _async_ensure_relay_locked(self) -> None:
         if self._relay_task is not None and not self._relay_task.done():
             return
         self._relay_task = asyncio.get_running_loop().create_task(
@@ -431,10 +446,23 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
         )
 
     async def _async_restart_relay(self) -> None:
-        """Apply a new stream quality by restarting the relay session."""
-        await self._async_stop_relay_task()
-        if self._viewers:
-            await self._async_ensure_relay()
+        """Apply a new stream quality or clip by restarting the relay session."""
+        async with self._relay_lock:
+            await self._async_stop_relay_task()
+            if self._viewers:
+                self._relay_task = asyncio.get_running_loop().create_task(
+                    self._async_relay()
+                )
+
+    def _clear_playback_selection(
+        self, playback: PlaybackSelection | None
+    ) -> None:
+        """Drop this session's clip selection, but never someone else's."""
+        if (
+            playback is not None
+            and self.coordinator.playback_selection.get(self._device_id) is playback
+        ):
+            self.coordinator.playback_selection.pop(self._device_id, None)
 
     async def _async_relay(self) -> None:
         """Send relay media to the viewers until the session ends."""
@@ -521,6 +549,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
         first_part = True
         session_id = ""
         data_sequence = 0
+        last_acked = 0
         try:
             writer.write(
                 _relay_head(relay, track_id, request_path, host, term_id).encode()
@@ -553,9 +582,10 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
                         sequence_text = headers.get("x-data-sequence", "")
                         if sequence_text.isdigit():
                             data_sequence = int(sequence_text)
-                        if session_id and data_sequence % 25 == 0 and data_sequence:
+                        if _should_ack(session_id, data_sequence, last_acked):
                             writer.write(_ack_frame(session_id, data_sequence))
                             await writer.drain()
+                            last_acked = data_sequence
                     yield payload
                     if playback and _is_clip_end(headers, playback.end_time):
                         return
@@ -583,7 +613,7 @@ class TapoCloudCamera(TapoCloudEntity, Camera):
                 with contextlib.suppress(Exception):
                     writer.write(_control_frame(_playback_stop_request(user_id, 2), 50))
                     await writer.drain()
-                self.coordinator.playback_selection.pop(self._device_id, None)
+                self._clear_playback_selection(playback)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()

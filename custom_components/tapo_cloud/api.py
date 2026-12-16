@@ -1209,6 +1209,44 @@ class TPLinkCloudBridge:
             lambda: cloud.async_passthrough(app_server_url, device_id, request_data),
         )
 
+    async def async_get_media_key(
+        self, device: dict[str, Any]
+    ) -> dict[str, str] | None:
+        """AES key used to decrypt encrypted relay media parts.
+
+        The app calls ``getAESEncryptKey`` before opening playback; the
+        relay then marks encrypted bodies with ``X-If-Encrypt: 1`` or the
+        HKDF/HMAC variant with ``X-Nonce`` and ``X-Data-Hmac``.
+        """
+        try:
+            responses = await self.async_tapo_services_sync(
+                device,
+                [
+                    {
+                        "method": "getAESEncryptKey",
+                        "params": {"cet": {"get_aes_key": {}}},
+                    }
+                ],
+            )
+        except TPLinkCloudError:
+            return None
+        for response in responses:
+            result = response.get("result")
+            if not isinstance(result, dict):
+                continue
+            aes_key = result.get("aes_key")
+            if not isinstance(aes_key, str) or not aes_key:
+                continue
+            return {
+                "aes_key": aes_key,
+                "aes_iv": result.get("aes_iv")
+                if isinstance(result.get("aes_iv"), str)
+                else "0" * 32,
+                "hkdf_aes_key": result.get("hkdf_aes_key", aes_key),
+                "hkdf_hmac_key": result.get("hkdf_hmac_key", ""),
+            }
+        return None
+
     async def async_get_playback_user_id(
         self, device: dict[str, Any]
     ) -> int | None:

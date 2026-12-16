@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import TPLinkCloudBridge, build_ssl_context
+from .clip import ClipStore, TapoClipView
 from .const import (
     CONF_KASA_HOST,
     CONF_KASA_REFRESH_TOKEN,
@@ -37,6 +38,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         domain_data[_SSL_CONTEXT_KEY] = await hass.async_add_executor_job(
             build_ssl_context
         )
+    if "clip_store" not in domain_data:
+        domain_data["clip_store"] = ClipStore(hass)
+        hass.http.register_view(TapoClipView())
 
     bridge = TPLinkCloudBridge(
         async_get_clientsession(hass),

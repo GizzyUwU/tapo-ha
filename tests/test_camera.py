@@ -7,6 +7,7 @@ import pytest
 
 from custom_components.tapo_cloud.camera import (
     CLIENT_BOUNDARY,
+    TapoCloudCamera,
     _ack_frame,
     _control_error,
     _control_frame,
@@ -18,7 +19,9 @@ from custom_components.tapo_cloud.camera import (
     _read_part,
     _read_part_ex,
     _relay_head,
+    _should_ack,
 )
+from custom_components.tapo_cloud.coordinator import PlaybackSelection
 
 RELAY = {
     "relayUrl": "https://relay.example/rs?blob",
@@ -137,6 +140,48 @@ def test_clip_end_uses_the_camera_wall_clock_pts() -> None:
     assert _is_clip_end({"x-data-pts": "1797293653000"}, 1797293653)
     assert not _is_clip_end({"x-data-pts": "1797293652999"}, 1797293653)
     assert not _is_clip_end({}, 1797293653)
+
+
+def test_ack_window_acks_when_the_camera_needs_it() -> None:
+    assert _should_ack("123", 25, 0)
+    assert not _should_ack("123", 24, 0)
+    assert not _should_ack("", 25, 0)
+    assert _should_ack("123", 30, 24)
+
+
+def test_clear_playback_selection_only_drops_its_own_clip() -> None:
+    from unittest.mock import MagicMock
+
+    old = PlaybackSelection(start_time=1, end_time=2)
+    new = PlaybackSelection(start_time=3, end_time=4)
+    coordinator = MagicMock()
+    coordinator.playback_selection = {"camera": new}
+    camera = object.__new__(TapoCloudCamera)
+    camera.coordinator = coordinator
+    camera._device_id = "camera"
+
+    camera._clear_playback_selection(old)
+    assert coordinator.playback_selection == {"camera": new}
+
+    camera._clear_playback_selection(new)
+    assert coordinator.playback_selection == {}
+
+
+def test_still_stream_is_disabled_during_playback() -> None:
+    from unittest.mock import MagicMock
+
+    coordinator = MagicMock()
+    camera = object.__new__(TapoCloudCamera)
+    camera.coordinator = coordinator
+    camera._device_id = "camera"
+
+    coordinator.playback_selection_for.return_value = None
+    assert camera.use_stream_for_stills is True
+
+    coordinator.playback_selection_for.return_value = PlaybackSelection(
+        start_time=1, end_time=2
+    )
+    assert camera.use_stream_for_stills is False
 
 
 def test_control_frame_uses_the_requested_window_size() -> None:
