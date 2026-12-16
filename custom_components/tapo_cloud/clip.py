@@ -421,7 +421,7 @@ def _extract_g711_audio(ts_bytes: bytes) -> tuple[bytes, str, int]:
     return b"", "", 0
 
 
-def _remux_ts_to_mp4(ts_bytes: bytes, out_path: Path) -> None:
+def _remux_ts_to_mp4(ts_path: Path, out_path: Path) -> None:
     """Remux Tapo MPEG-TS into a browser-safe MP4.
 
     The relay download delivers a normal MPEG-TS H.264 stream. Remux it
@@ -436,11 +436,9 @@ def _remux_ts_to_mp4(ts_bytes: bytes, out_path: Path) -> None:
     if not ffmpeg:
         raise ValueError("ffmpeg is not available")
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    ts_bytes = ts_path.read_bytes()
     audio, audio_fmt, audio_rate = _extract_g711_audio(ts_bytes)
-    with tempfile.NamedTemporaryFile(suffix=".ts") as ts_file, \
-            tempfile.NamedTemporaryFile(suffix=".g711") as a_file:
-        ts_file.write(ts_bytes)
-        ts_file.flush()
+    with tempfile.NamedTemporaryFile(suffix=".g711") as a_file:
         if audio:
             a_file.write(audio)
             a_file.flush()
@@ -454,7 +452,7 @@ def _remux_ts_to_mp4(ts_bytes: bytes, out_path: Path) -> None:
                     "-loglevel",
                     "error",
                     "-i",
-                    ts_file.name,
+                    str(ts_path),
                     "-f",
                     audio_fmt,
                     "-ar",
@@ -488,7 +486,7 @@ def _remux_ts_to_mp4(ts_bytes: bytes, out_path: Path) -> None:
                     "-loglevel",
                     "error",
                     "-i",
-                    ts_file.name,
+                    str(ts_path),
                     "-map",
                     "0:v:0",
                     "-an",
@@ -519,13 +517,17 @@ async def async_get_clip_file(
     async with store.lock_for(device_id, start_time, end_time):
         if path.exists():
             return path
-        ts_bytes = await _async_fetch_clip_ts(
-            coordinator, device_id, start_time, end_time
-        )
         ts_path = path.with_suffix(".ts")
-        await coordinator.hass.async_add_executor_job(ts_path.write_bytes, ts_bytes)
+        # Reuse cached TS file if it exists
+        if ts_path.exists():
+            _LOGGER.debug("Reusing cached TS file for %s %s-%s", device_id, start_time, end_time)
+        else:
+            ts_bytes = await _async_fetch_clip_ts(
+                coordinator, device_id, start_time, end_time
+            )
+            await coordinator.hass.async_add_executor_job(ts_path.write_bytes, ts_bytes)
         await coordinator.hass.async_add_executor_job(
-            _remux_ts_to_mp4, ts_bytes, path
+            _remux_ts_to_mp4, ts_path, path
         )
         _LOGGER.debug(
             "Generated clip MP4 for %s %s-%s (%s bytes)",
