@@ -51,6 +51,12 @@ save_event_clip:
           min: 0
           max: 300
           mode: box
+    save_path:
+      name: Save to path
+      description: Optional destination path to copy the clip to (e.g. /media/local/doorbell/{{ event_time }}_{{ event_type }}.mp4). Template variables include device_id, clip_start, clip_end, timestamp, event_type.
+      example: /media/local/doorbell/clip.mp4
+      selector:
+        text:
     include_past:
       name: Include past recordings
       description: Also download recordings older than the point this device started being tracked. Off by default so historical footage is never pulled in.

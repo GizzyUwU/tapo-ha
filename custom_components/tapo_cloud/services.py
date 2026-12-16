@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import time
+from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
@@ -33,6 +35,7 @@ FIELD_EVENT_TYPE = "event_type"
 FIELD_WAIT = "wait"
 FIELD_LOOKBACK = "lookback"
 FIELD_INCLUDE_PAST = "include_past"
+FIELD_SAVE_PATH = "save_path"
 
 # Fired after a clip has been stored (or when no recording was available).
 EVENT_CLIP_SAVED = f"{DOMAIN}_event_clip_saved"
@@ -82,6 +85,7 @@ SAVE_EVENT_CLIP_SCHEMA = vol.Schema(
             vol.Coerce(int), vol.Range(min=0, max=MAX_WAIT)
         ),
         vol.Optional(FIELD_INCLUDE_PAST, default=False): cv.boolean,
+        vol.Optional(FIELD_SAVE_PATH): cv.string,
     }
 )
 
@@ -250,6 +254,13 @@ def _new_clips(
     return [clip for clip in clips if clip.end_time > started]
 
 
+def _copy_clip_to_path(source: Path, dest: str) -> None:
+    """Copy a clip to a destination path, creating directories as needed."""
+    dest_path = Path(dest)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, dest_path)
+
+
 def _not_found_reason(
     raw: list[PlaybackClip],
     finished: list[PlaybackClip],
@@ -355,6 +366,42 @@ async def _async_save_event_clip(hass: HomeAssistant, call: ServiceCall) -> None
     path = await async_get_clip_file(
         store, coordinator, device_id, clip.start_time, clip.end_time
     )
+    
+    # Copy to save_path if provided
+    saved_path = None
+    save_path_template = call.data.get(FIELD_SAVE_PATH)
+    if save_path_template:
+        try:
+            # Render the template
+            template = cv.template(save_path_template)
+            template.hass = hass
+            save_path = template.async_render(
+                {
+                    "device_id": device_id,
+                    "clip_start": clip.start_time,
+                    "clip_end": clip.end_time,
+                    "timestamp": timestamp,
+                    "event_type": call.data.get(FIELD_EVENT_TYPE),
+                }
+            )
+            
+            # Copy the file
+            save_path = str(save_path)
+            await hass.async_add_executor_job(
+                _copy_clip_to_path, path, save_path
+            )
+            saved_path = save_path
+            _LOGGER.info(
+                "Saved clip %s %s-%s to %s",
+                device_id,
+                clip.start_time,
+                clip.end_time,
+                saved_path,
+            )
+        except Exception as err:
+            _LOGGER.error(
+                "Failed to save clip to %s: %s", save_path_template, err
+            )
     hass.bus.async_fire(
         EVENT_CLIP_SAVED,
         {
@@ -365,6 +412,7 @@ async def _async_save_event_clip(hass: HomeAssistant, call: ServiceCall) -> None
             "clip_start": clip.start_time,
             "clip_end": clip.end_time,
             "path": str(path),
+            "saved_path": saved_path,
             "media_content_id": (
                 f"media-source://{DOMAIN}/device/{device_id}/clip/{clip.key}"
             ),

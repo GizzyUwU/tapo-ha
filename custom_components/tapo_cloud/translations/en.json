@@ -127,6 +127,10 @@
           "name": "Wait for recording",
           "description": "Seconds to poll the SD-card index until the finished clip appears."
         },
+        "save_path": {
+          "name": "Save to path",
+          "description": "Optional destination path to copy the clip to. Template variables include device_id, clip_start, clip_end, timestamp, event_type."
+        },
         "include_past": {
           "name": "Include past recordings",
           "description": "Also download recordings older than the point this device started being tracked. Off by default so historical footage is never backfilled."
