@@ -97,5 +97,73 @@
         "name": "Stream quality"
       }
     }
+  },
+  "services": {
+    "save_event_clip": {
+      "name": "Save event clip from SD card",
+      "description": "Download the SD-card recording around a Tapo doorbell or motion event into Home Assistant.",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "The Tapo device to download from. Inferred from the target entity when omitted."
+        },
+        "timestamp": {
+          "name": "Event time",
+          "description": "When the event happened, as an ISO timestamp or epoch seconds/milliseconds. Defaults to now."
+        },
+        "before": {
+          "name": "Seconds before",
+          "description": "Seconds before the event to include in the search window."
+        },
+        "after": {
+          "name": "Seconds after",
+          "description": "Seconds after the event to include in the search window."
+        },
+        "event_type": {
+          "name": "Event type",
+          "description": "Optional label (ring, motion, person, ...) included in the saved event."
+        },
+        "wait": {
+          "name": "Wait for recording",
+          "description": "Seconds to poll the SD-card index until the finished clip appears."
+        },
+        "include_past": {
+          "name": "Include past recordings",
+          "description": "Also download recordings older than the point this device started being tracked. Off by default so historical footage is never backfilled."
+        }
+      }
+    },
+    "download_recent_clips": {
+      "name": "Download recent SD-card clips",
+      "description": "Sweep finished SD-card recordings from the recent past into Home Assistant.",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Limit the sweep to one Tapo device. Omit to sweep all cameras and doorbells."
+        },
+        "lookback": {
+          "name": "Lookback",
+          "description": "How many seconds back to search for finished clips."
+        },
+        "include_past": {
+          "name": "Include past recordings",
+          "description": "Also download recordings older than the point this device started being tracked. Off by default so historical footage is never backfilled."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "invalid_clip_timestamp": {
+      "message": "Invalid Tapo clip timestamp: {timestamp}"
+    },
+    "clip_device_not_found": {
+      "message": "No Tapo device was given. Set a target entity or device_id."
+    },
+    "clip_device_unavailable": {
+      "message": "Tapo device {device_id} is not available."
+    },
+    "clip_store_unavailable": {
+      "message": "Tapo clip storage is not initialized yet."
+    }
   }
 }

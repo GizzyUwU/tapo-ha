@@ -26,8 +26,15 @@ from .const import (
     PLATFORMS,
 )
 from .coordinator import TapoCloudCoordinator
+from .services import async_setup_services
 
 _SSL_CONTEXT_KEY = "ssl_context"
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Set up the Tapo Cloud domain services."""
+    async_setup_services(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

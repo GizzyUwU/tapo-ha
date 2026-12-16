@@ -520,12 +520,21 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         return user_id
 
     async def async_playback_clips(
-        self, device_id: str, start_time: int, end_time: int
+        self,
+        device_id: str,
+        start_time: int,
+        end_time: int,
+        *,
+        force: bool = False,
     ) -> list[PlaybackClip]:
-        """Recorded clips overlapping a time window, with a short cache."""
+        """Recorded clips overlapping a time window, with a short cache.
+
+        Pass ``force=True`` when polling for a recording that has just
+        finished, so a cached empty result cannot hide the new segment.
+        """
         window = (int(start_time), int(end_time))
         cached = self._playback_cache.get(device_id)
-        if cached is not None:
+        if cached is not None and not force:
             expires, cached_window, clips = cached
             if cached_window == window and monotonic() < expires:
                 return clips

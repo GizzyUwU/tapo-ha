@@ -1,0 +1,85 @@
+save_event_clip:
+  name: Save event clip from SD card
+  description: Download the SD-card recording around a Tapo doorbell or motion event into Home Assistant and fire a tapo_cloud_event_clip_saved event.
+  target:
+    entity:
+      integration: tapo_cloud
+      domain: event
+  fields:
+    device_id:
+      name: Device ID
+      description: The Tapo device to download from. Inferred from the target entity when omitted.
+      example: 803C3E996CA57D04861778F31F955A1424E5C8BA
+      selector:
+        text: {}
+    timestamp:
+      name: Event time
+      description: When the event happened, as an ISO timestamp or epoch seconds/milliseconds. Defaults to now.
+      example: "2026-12-16T14:00:00+00:00"
+      selector:
+        text: {}
+    before:
+      name: Seconds before
+      description: How many seconds before the event to include in the search window.
+      default: 5
+      selector:
+        number:
+          min: 0
+          max: 600
+          mode: box
+    after:
+      name: Seconds after
+      description: How many seconds after the event to include in the search window.
+      default: 15
+      selector:
+        number:
+          min: 0
+          max: 600
+          mode: box
+    event_type:
+      name: Event type
+      description: Optional label (ring, motion, person, ...) included in the saved event.
+      example: motion
+      selector:
+        text: {}
+    wait:
+      name: Wait for recording
+      description: Seconds to poll the SD-card index until the finished clip appears. Set 0 to use only what is indexed immediately.
+      default: 30
+      selector:
+        number:
+          min: 0
+          max: 300
+          mode: box
+    include_past:
+      name: Include past recordings
+      description: Also download recordings older than the point this device started being tracked. Off by default so historical footage is never pulled in.
+      default: false
+      selector:
+        boolean: {}
+
+download_recent_clips:
+  name: Download recent SD-card clips
+  description: Sweep the SD-card index for finished recordings from the recent past and copy any missing ones into Home Assistant. Intended for a periodic automation.
+  fields:
+    device_id:
+      name: Device ID
+      description: Limit the sweep to one Tapo device. Omit to sweep all configured cameras and doorbells.
+      example: 803C3E996CA57D04861778F31F955A1424E5C8BA
+      selector:
+        text: {}
+    lookback:
+      name: Lookback
+      description: How many seconds back to search. Overlaps previous sweeps so clips still being written are picked up on a later pass.
+      default: 900
+      selector:
+        number:
+          min: 60
+          max: 86400
+          mode: box
+    include_past:
+      name: Include past recordings
+      description: Also download recordings older than the point this device started being tracked. Off by default so historical footage is never backfilled.
+      default: false
+      selector:
+        boolean: {}
