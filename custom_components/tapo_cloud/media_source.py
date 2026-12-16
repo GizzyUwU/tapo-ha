@@ -25,8 +25,8 @@ from homeassistant.components.media_source import (
 )
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN
 from .clip import ClipStore
+from .const import DOMAIN
 from .coordinator import (
     CloudNotification,
     PlaybackClip,

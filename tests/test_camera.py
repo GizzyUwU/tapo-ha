@@ -6,6 +6,7 @@ import asyncio
 import pytest
 
 from custom_components.tapo_cloud.camera import (
+    ACK_WINDOW,
     CLIENT_BOUNDARY,
     TapoCloudCamera,
     _ack_frame,
@@ -143,10 +144,12 @@ def test_clip_end_uses_the_camera_wall_clock_pts() -> None:
 
 
 def test_ack_window_acks_when_the_camera_needs_it() -> None:
-    assert _should_ack("123", 25, 0)
-    assert not _should_ack("123", 24, 0)
-    assert not _should_ack("", 25, 0)
-    assert _should_ack("123", 30, 24)
+    assert _should_ack("123", ACK_WINDOW, 0)
+    assert not _should_ack("123", ACK_WINDOW - 1, 0)
+    assert not _should_ack("", ACK_WINDOW, 0)
+    # After an ack at 24, the next one is due a full window later.
+    assert _should_ack("123", 24 + ACK_WINDOW, 24)
+    assert not _should_ack("123", 24 + ACK_WINDOW - 1, 24)
 
 
 def test_clear_playback_selection_only_drops_its_own_clip() -> None:

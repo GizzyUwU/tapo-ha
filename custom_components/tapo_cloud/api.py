@@ -273,15 +273,21 @@ def _iter_response_results(response: Any) -> list[dict[str, Any]]:
 
 
 def _iter_nested_entries(value: Any) -> list[dict[str, Any]]:
-    """Collect Tapo's ``foo_1``/``foo_2`` list-shaped maps."""
+    """Collect Tapo's ``foo_1``/``foo_2`` list-shaped maps.
+
+    A list may also carry plain entry dicts, so only unwrap a wrapper item
+    when it actually nests dicts; otherwise the item is the entry itself.
+    """
     if isinstance(value, dict):
         return [value]
     if not isinstance(value, list):
         return []
     entries: list[dict[str, Any]] = []
     for item in value:
-        if isinstance(item, dict):
-            entries.extend(entry for entry in item.values() if isinstance(entry, dict))
+        if not isinstance(item, dict):
+            continue
+        nested = [entry for entry in item.values() if isinstance(entry, dict)]
+        entries.extend(nested or [item])
     return entries
 
 

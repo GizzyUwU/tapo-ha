@@ -325,8 +325,9 @@ async def test_new_notifications_are_reported_once() -> None:
 
     await TapoCloudCoordinator._async_fetch_notifications(coordinator)
     assert [event.msg_id for event in coordinator.notifications] == ["new-1"]
-    # The snapshot was also recorded in per-device history for media browsing.
-    assert [n.msg_id for n in coordinator.event_history["doorbell"]] == ["new-1"]
+    # The snapshot was also recorded in per-device history (newest first),
+    # which is the media browser's feed and keeps already-seen events.
+    assert coordinator.event_history["doorbell"][0].msg_id == "new-1"
 
     await TapoCloudCoordinator._async_fetch_notifications(coordinator)
     assert coordinator.notifications == []

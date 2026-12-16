@@ -32,6 +32,8 @@ Camera and doorbell detections are read from the Tapo app's notification history
 
 The integration also fires `tapo_cloud_device_offline` / `tapo_cloud_device_online` events on the Home Assistant event bus when a device drops off or rejoins the TP-Link cloud, so you can build automations that alert you the moment a firmware update knocks something out.
 
+Recordings can also be pulled down and kept in Home Assistant instead of only being streamed: the `tapo_cloud.download_recent_clips` service sweeps a camera's SD card for finished clips (only new recordings — pre-existing history is never backfilled unless you ask for it with `include_past`) and `tapo_cloud.save_event_clip` fetches the clip around one doorbell ring or detection. Both land in the Media panel as playable MP4s. See [docs/AUTOMATIONS.md](docs/AUTOMATIONS.md) for ready-made automations.
+
 Each cloud-connectivity sensor exposes a `matter_capable` attribute flagging devices whose hardware is Matter-certified — those can be commissioned into Home Assistant's fully local Matter integration instead. See the [Matter migration guide](docs/MATTER.md) for the long-term exit strategy from TP-Link's protocol churn.
 
 ### Local protocol detection

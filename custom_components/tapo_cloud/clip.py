@@ -29,6 +29,7 @@ from homeassistant.core import HomeAssistant
 
 from .api import RELAY_STREAM_TYPE_PLAYBACK
 from .camera import (
+    ACK_WINDOW,
     IDLE_TIMEOUT,
     READ_LIMIT,
     _ack_frame,
@@ -47,7 +48,6 @@ _LOGGER = logging.getLogger(__name__)
 
 TOKEN_TTL = 60 * 10
 MAX_CLIP_BYTES = 256 << 20
-ACK_EVERY = 25
 CLIP_CACHE_VERSION = "v4"
 
 
@@ -320,7 +320,7 @@ async def _async_fetch_clip_ts(
                 sequence_text = headers.get("x-data-sequence", "")
                 if sequence_text.isdigit():
                     sequence = int(sequence_text)
-                    if session_id and sequence - last_acked >= ACK_EVERY:
+                    if session_id and sequence - last_acked >= ACK_WINDOW:
                         writer.write(_ack_frame(session_id, sequence))
                         await writer.drain()
                         last_acked = sequence
@@ -364,7 +364,7 @@ def _extract_g711_audio(ts_bytes: bytes) -> tuple[bytes, str, int]:
 
     The PMT marks it with a private stream type (0x90 A-law / 0x91 u-law)
     that ffmpeg cannot decode itself. Parse PAT -> PMT -> PES like ontapo's
-    tsdemux; return ``(raw_samples, ffmpeg_format, sample_rate)``.
+    TS demuxer; return ``(raw_samples, ffmpeg_format, sample_rate)``.
     """
     pmt_pid = -1
     audio_pid = -1
